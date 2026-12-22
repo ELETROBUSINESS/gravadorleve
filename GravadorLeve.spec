@@ -8,7 +8,7 @@ a = Analysis(
         ('icone-gravador.ico', '.'),
         ('icone-gravador.png', '.'),
     ],
-    hiddenimports=['updater', 'version'],
+    hiddenimports=['updater', 'version', 'screen_preview'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

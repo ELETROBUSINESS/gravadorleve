@@ -59,7 +59,7 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilen
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
 [Code]
-function RemoveOldInstallFromRoot(RootKey: Integer; const KeyPath: String): Boolean;
+function RemoveOldInstallFromRoot(RootKey: Integer; const KeyPath: String; RequireAdmin: Boolean): Boolean;
 var
   UninstallStr: String;
   OldLocation: String;
@@ -85,8 +85,10 @@ begin
       Exit;
   end;
 
-  // Desinstala silenciosamente a copia antiga (ex: instalacao antiga em Program Files).
-  if Exec(UninstallStr, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  // Para instalacoes antigas em Program Files (HKLM/HKLM64), usa ShellExec('runas') para elevar UAC uma unica vez.
+  if RequireAdmin then
+    Result := ShellExec('runas', UninstallStr, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) and (ResultCode = 0)
+  else if Exec(UninstallStr, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
     Result := (ResultCode = 0);
 end;
 
@@ -109,9 +111,9 @@ begin
   if CurStep = ssInstall then
   begin
     // Remove copias antigas em outro diretorio (ex.: migracao admin/Program Files -> por usuario).
-    RemoveOldInstallFromRoot(HKCU, '{#MyAppUninstallKey}');
-    RemoveOldInstallFromRoot(HKLM, '{#MyAppUninstallKey}');
-    RemoveOldInstallFromRoot(HKLM64, '{#MyAppUninstallKey}');
+    RemoveOldInstallFromRoot(HKCU, '{#MyAppUninstallKey}', False);
+    RemoveOldInstallFromRoot(HKLM, '{#MyAppUninstallKey}', True);
+    RemoveOldInstallFromRoot(HKLM64, '{#MyAppUninstallKey}', True);
   end;
 
   if (CurStep = ssPostInstall) and (not WizardSilent()) then

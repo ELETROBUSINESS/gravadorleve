@@ -22,6 +22,7 @@ import wave
 
 import pyaudiowpatch as pyaudio
 
+from screen_preview import capture_monitor_ppm, get_work_area
 from updater import (
     UpdateError,
     download_installer,
@@ -2094,11 +2095,17 @@ class GravadorApp:
         self.root = root
         self.root.title("Gravador Leve")
         self.root.configure(bg=BG)
-        self.root.geometry("360x560")
-        self.root.resizable(False, False)
+        self.root.geometry("360x440")
+        self.root.minsize(360, 420)
+        self.root.resizable(True, True)
         self.root.overrideredirect(True)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._fallback_minimized = False
+        self._is_maximized = False
+        self._normal_geometry = "360x440"
+        self._preview_photo = None
+        self._last_preview_ts = 0.0
+        self._preview_active = False
         self._app_icon_img = None
         self._apply_icon(self.root)
 
@@ -2167,7 +2174,8 @@ class GravadorApp:
         self.root.update_idletasks()
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
-        self.root.geometry(f"+{(sw - 360) // 2}+{(sh - 560) // 2}")
+        self.root.geometry(f"+{(sw - 360) // 2}+{(sh - 440) // 2}")
+        self._normal_geometry = self.root.geometry()
 
         self._start_preview_monitor()
         self._start_hotkey_listener()
@@ -2327,7 +2335,66 @@ class GravadorApp:
         self._drag_x = event.x_root - self.root.winfo_x()
         self._drag_y = event.y_root - self.root.winfo_y()
 
+    def _toggle_maximize(self):
+        if hasattr(self, "help_tooltip"):
+            self.help_tooltip.hide()
+        if not self._is_maximized:
+            self._normal_geometry = self.root.geometry()
+            wx, wy, ww, wh = get_work_area()
+            self.root.geometry(f"{ww}x{wh}+{wx}+{wy}")
+            self._is_maximized = True
+            if hasattr(self, "max_btn"):
+                self.max_btn.configure(text="❐")
+            self._set_preview_visible(True)
+        else:
+            self._is_maximized = False
+            self.root.geometry(self._normal_geometry or "360x440")
+            if hasattr(self, "max_btn"):
+                self.max_btn.configure(text="□")
+            self._set_preview_visible(False)
+
+    def _set_preview_visible(self, visible):
+        self._preview_active = bool(visible)
+        if not hasattr(self, "preview_frame"):
+            return
+        if visible:
+            if not self.preview_frame.winfo_manager():
+                self.preview_frame.pack(fill="both", expand=True, pady=(8, 18), before=self.ready_controls_row)
+            self._last_preview_ts = 0.0
+        else:
+            self.preview_frame.pack_forget()
+            self._preview_photo = None
+            if hasattr(self, "preview_canvas"):
+                self.preview_canvas.delete("preview_img")
+                self.preview_canvas.itemconfigure(self.preview_placeholder_id, state="normal")
+
+    def _render_screen_preview(self):
+        if not self._preview_active or not hasattr(self, "preview_canvas"):
+            return
+        cw = int(self.preview_canvas.winfo_width())
+        ch = int(self.preview_canvas.winfo_height())
+        if cw < 120 or ch < 80:
+            return
+        max_w = min(cw, 960)
+        max_h = min(ch, 540)
+        res = capture_monitor_ppm(self._selected_monitor_idx(), max_w, max_h)
+        if not res:
+            self.preview_canvas.itemconfigure(self.preview_placeholder_id, state="normal")
+            return
+        ppm_bytes, pw, ph = res
+        try:
+            photo = tk.PhotoImage(data=ppm_bytes)
+        except Exception:
+            return
+        self._preview_photo = photo
+        self.preview_canvas.delete("preview_img")
+        self.preview_canvas.create_image(cw // 2, ch // 2, image=photo, anchor="center", tags="preview_img")
+        self.preview_canvas.coords(self.preview_placeholder_id, cw // 2, ch // 2)
+        self.preview_canvas.itemconfigure(self.preview_placeholder_id, state="hidden")
+
     def _do_drag(self, event):
+        if self._is_maximized:
+            return
         self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
 
     def _build_shell(self):
@@ -2367,6 +2434,15 @@ class GravadorApp:
         close_btn.bind("<Enter>", lambda e: close_btn.configure(fg=WHITE))
         close_btn.bind("<Leave>", lambda e: close_btn.configure(fg=MUTED))
 
+        self.max_btn = tk.Label(
+            self.titlebar, text="□", bg=BG, fg=MUTED,
+            font=("Segoe UI", 10), padx=8, cursor="hand2",
+        )
+        self.max_btn.pack(side="right")
+        self.max_btn.bind("<Button-1>", lambda e: self._toggle_maximize())
+        self.max_btn.bind("<Enter>", lambda e: self.max_btn.configure(fg=WHITE))
+        self.max_btn.bind("<Leave>", lambda e: self.max_btn.configure(fg=MUTED))
+
         min_btn = tk.Label(
             self.titlebar, text="—", bg=BG, fg=MUTED,
             font=("Segoe UI", 10), padx=8, cursor="hand2",
@@ -2385,54 +2461,80 @@ class GravadorApp:
         frame = tk.Frame(self.container, bg=BG, padx=26, pady=12)
         self.views["ready"] = frame
 
-        tk.Label(
-            frame, text="Pronto", bg=BG, fg=WHITE, font=("Segoe UI", 22, "bold")
-        ).pack(pady=(22, 16))
-
-        self.start_canvas = tk.Canvas(
-            frame, width=116, height=116, bg=BG, highlightthickness=0, cursor="hand2"
+        # Area de previa ao vivo (exibida ao expandir / maximizar a janela)
+        self.preview_frame = tk.Frame(
+            frame, bg=BORDER, padx=1, pady=1,
         )
-        self.start_canvas.create_oval(6, 6, 110, 110, outline=BORDER, width=3)
-        self.start_circle = self.start_canvas.create_oval(18, 18, 98, 98, fill=ACCENT, outline="")
-        self.start_canvas.pack(pady=(0, 34))
-        self.start_canvas.bind("<Button-1>", lambda e: self._on_start_click())
-        self.start_canvas.bind("<Enter>", lambda e: self.start_canvas.itemconfig(self.start_circle, fill=ACCENT_HOVER))
-        self.start_canvas.bind("<Leave>", lambda e: self.start_canvas.itemconfig(self.start_circle, fill=ACCENT))
+        self.preview_canvas = tk.Canvas(
+            self.preview_frame, bg=SURFACE, highlightthickness=0,
+        )
+        self.preview_canvas.pack(fill="both", expand=True)
+        self.preview_placeholder_id = self.preview_canvas.create_text(
+            200, 120, text="Prévia ao vivo", fill=MUTED, font=("Segoe UI", 12),
+        )
+        self.preview_canvas.bind(
+            "<Configure>",
+            lambda e: self.preview_canvas.coords(
+                self.preview_placeholder_id, e.width // 2, e.height // 2
+            ),
+        )
 
-        tk.Label(
-            frame, text="Qualidade", bg=BG, fg=MUTED, font=("Segoe UI", 9)
-        ).pack(anchor="w", pady=(0, 6))
+        # Linha principal inspirada no layout minimalista: tempo | botao Gravar | atalho
+        self.ready_controls_row = tk.Frame(frame, bg=BG)
+        self.ready_controls_row.pack(pady=(34, 24))
 
-        seg_box = tk.Frame(frame, bg=SURFACE, padx=3, pady=3)
-        seg_box.pack(fill="x", pady=(0, 22))
-        self.seg_btns = {}
-        for name in PRESETS.keys():
-            lbl = tk.Label(
-                seg_box, text=name, font=("Segoe UI", 9, "bold"),
-                pady=8, cursor="hand2",
-            )
-            lbl.pack(side="left", fill="x", expand=True)
-            lbl.bind("<Button-1>", lambda e, n=name: self._select_preset(n))
-            self.seg_btns[name] = lbl
-        self._refresh_preset_buttons()
+        self.ready_timer_lbl = tk.Label(
+            self.ready_controls_row, text="00:00", bg=BG, fg=MUTED,
+            font=("Segoe UI", 11),
+        )
+        self.ready_timer_lbl.pack(side="left", padx=(0, 18))
 
-        mic_row = tk.Frame(frame, bg=BG)
+        self.start_pill = tk.Canvas(
+            self.ready_controls_row, width=136, height=46, bg=BG,
+            highlightthickness=0, cursor="hand2",
+        )
+        self._draw_pill(self.start_pill, 136, 46, ACCENT)
+        self.start_pill_text = self.start_pill.create_text(
+            68, 23, text="Gravar", fill=WHITE, font=("Segoe UI", 12, "bold"),
+        )
+        self.start_pill.pack(side="left")
+        self.start_pill.bind("<Button-1>", lambda e: self._on_start_click())
+        self.start_pill.bind(
+            "<Enter>", lambda e: self._recolor_pill(self.start_pill, ACCENT_HOVER)
+        )
+        self.start_pill.bind(
+            "<Leave>", lambda e: self._recolor_pill(self.start_pill, ACCENT)
+        )
+
+        self.ready_hotkey_lbl = tk.Label(
+            self.ready_controls_row, text="Ctrl+Shift+P", bg=BG, fg=MUTED,
+            font=("Segoe UI", 9),
+        )
+        self.ready_hotkey_lbl.pack(side="left", padx=(18, 0))
+
+        # Medidores discretos de audio
+        audio_box = tk.Frame(frame, bg=BG)
+        audio_box.pack(fill="x", pady=(10, 18))
+
+        mic_row = tk.Frame(audio_box, bg=BG)
         mic_row.pack(fill="x", pady=(0, 10))
         tk.Label(mic_row, text="Microfone", bg=BG, fg=MUTED, font=("Segoe UI", 9), width=11, anchor="w").pack(side="left")
         self.ready_mic_bar = MinimalBar(mic_row, height=4)
         self.ready_mic_bar.pack(side="left", fill="x", expand=True, padx=(6, 0))
 
-        sys_row = tk.Frame(frame, bg=BG)
-        sys_row.pack(fill="x", pady=(0, 22))
+        sys_row = tk.Frame(audio_box, bg=BG)
+        sys_row.pack(fill="x")
         tk.Label(sys_row, text="Som do PC", bg=BG, fg=MUTED, font=("Segoe UI", 9), width=11, anchor="w").pack(side="left")
         self.ready_sys_bar = MinimalBar(sys_row, height=4)
         self.ready_sys_bar.pack(side="left", fill="x", expand=True, padx=(6, 0))
 
-        enh_row = tk.Frame(frame, bg=BG)
-        enh_row.pack(fill="x", pady=(0, 28))
-        tk.Label(enh_row, text="Melhorar voz", bg=BG, fg=WHITE, font=("Segoe UI", 10, "bold")).pack(side="left")
-        self.enhance_switch = ToggleSwitch(enh_row, self.mic_enhance_var, command=self._save_config)
-        self.enhance_switch.pack(side="right")
+        # Resumo discreto do preset atual (configurado em Ajustes)
+        self.ready_meta_lbl = tk.Label(
+            frame, text="", bg=BG, fg=MUTED, font=("Segoe UI", 8), cursor="hand2",
+        )
+        self.ready_meta_lbl.pack(pady=(4, 10))
+        self.ready_meta_lbl.bind("<Button-1>", lambda e: self._open_settings())
+        self._refresh_ready_meta()
 
         self.update_banner_btn = tk.Label(
             frame, text="", bg=ACCENT, fg=WHITE,
@@ -2462,6 +2564,23 @@ class GravadorApp:
 
         if not self.ffmpeg_bin:
             self.folder_label.configure(text="FFmpeg não encontrado", fg=ACCENT)
+
+    def _draw_pill(self, canvas, w, h, color):
+        r = h // 2
+        canvas.create_oval(0, 0, h, h, fill=color, outline="", tags="pill_bg")
+        canvas.create_oval(w - h, 0, w, h, fill=color, outline="", tags="pill_bg")
+        canvas.create_rectangle(r, 0, w - r, h, fill=color, outline="", tags="pill_bg")
+
+    def _recolor_pill(self, canvas, color):
+        canvas.itemconfig("pill_bg", fill=color)
+
+    def _refresh_ready_meta(self):
+        if not hasattr(self, "ready_meta_lbl"):
+            return
+        preset = self.preset_var.get()
+        w, h, fps = PRESETS.get(preset, PRESETS[DEFAULT_PRESET])
+        voice_txt = "Voz melhorada" if self.mic_enhance_var.get() else "Voz padrão"
+        self.ready_meta_lbl.configure(text=f"{preset} ({h}p • {fps}fps)  •  {voice_txt}")
 
     def _build_recording_view(self):
         frame = tk.Frame(self.container, bg=BG, padx=26, pady=12)
@@ -2602,11 +2721,17 @@ class GravadorApp:
 
     def _refresh_preset_buttons(self):
         selected = self.preset_var.get()
-        for name, lbl in self.seg_btns.items():
-            if name == selected:
-                lbl.configure(bg=WHITE, fg=BG)
-            else:
-                lbl.configure(bg=SURFACE, fg=MUTED)
+        if hasattr(self, "seg_btns"):
+            for name, lbl in self.seg_btns.items():
+                try:
+                    if lbl.winfo_exists():
+                        if name == selected:
+                            lbl.configure(bg=WHITE, fg=BG)
+                        else:
+                            lbl.configure(bg=SURFACE, fg=MUTED)
+                except tk.TclError:
+                    pass
+        self._refresh_ready_meta()
 
     def _select_preset(self, name):
         self.preset_var.set(name)
@@ -2647,7 +2772,7 @@ class GravadorApp:
         win = tk.Toplevel(self.root)
         win.title(f"Ajustes • {APP_NAME} v{APP_VERSION}")
         win.configure(bg=BG)
-        win.geometry("330x515")
+        win.geometry("350x625")
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
@@ -2656,6 +2781,29 @@ class GravadorApp:
 
         body = tk.Frame(win, bg=BG, padx=20, pady=18)
         body.pack(fill="both", expand=True)
+
+        tk.Label(body, text="Qualidade de vídeo", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        seg_box = tk.Frame(body, bg=SURFACE, padx=3, pady=3)
+        seg_box.pack(fill="x", pady=(4, 12))
+        self.seg_btns = {}
+        for name in PRESETS.keys():
+            lbl = tk.Label(
+                seg_box, text=name, font=("Segoe UI", 9, "bold"),
+                pady=6, cursor="hand2",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+            lbl.bind("<Button-1>", lambda e, n=name: self._select_preset(n))
+            self.seg_btns[name] = lbl
+        self._refresh_preset_buttons()
+
+        enh_row = tk.Frame(body, bg=BG)
+        enh_row.pack(fill="x", pady=(0, 12))
+        tk.Label(enh_row, text="Melhorar voz", bg=BG, fg=TEXT, font=("Segoe UI", 9, "bold")).pack(side="left")
+        ToggleSwitch(
+            enh_row,
+            self.mic_enhance_var,
+            command=lambda: (self._refresh_ready_meta(), self._save_config()),
+        ).pack(side="right")
 
         tk.Label(body, text="Tela", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
         ttk.Combobox(
@@ -2765,6 +2913,7 @@ class GravadorApp:
 
         def close_and_save():
             self._refresh_folder_label()
+            self._refresh_ready_meta()
             self._save_config()
             win.destroy()
 
@@ -2996,6 +3145,7 @@ class GravadorApp:
             self.help_tooltip.hide()
         self._save_config()
         self._stop_preview_monitor()
+        self._preview_photo = None
         self.busy = True
         self._last_rec_sec = -1
         self._last_rec_live_text = ""
@@ -3231,6 +3381,13 @@ class GravadorApp:
             mic_display_db = DB_MIN if mic_db <= DB_MIN + 0.5 else min(DB_MAX, mic_db + gain)
             self.ready_mic_bar.set_db(mic_display_db)
             self.ready_sys_bar.set_db(sys_db)
+
+            # Atualiza previa ao vivo da tela apenas no modo expandido (~4 FPS)
+            if self._preview_active:
+                now_p = time.perf_counter()
+                if (now_p - self._last_preview_ts) >= 0.25:
+                    self._last_preview_ts = now_p
+                    self._render_screen_preview()
 
             # Amostra de linha de base (apenas em memoria, a cada 2s)
             if self.perf_monitor_var.get():
