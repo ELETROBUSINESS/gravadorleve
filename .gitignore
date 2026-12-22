@@ -1,0 +1,22 @@
+# Artefatos de build e distribuicao
+build/
+dist/
+installer_output/
+vendor/
+__pycache__/
+*.pyc
+*.pyo
+*.spec.bak
+*.bak
+
+# Executaveis soltos e logs/configs locais
+*.exe
+gravador_config.json
+gravador_erro.log
+perf_*.csv
+
+# Ambiente virtual e IDE
+.venv/
+venv/
+.vscode/
+.idea/
