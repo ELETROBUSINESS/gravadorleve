@@ -2159,6 +2159,7 @@ class GravadorApp:
         self.update_url_var = tk.StringVar(value=DEFAULT_UPDATE_MANIFEST_URL)
         self._update_busy = False
         self._pending_update = None
+        self._ui_queue = queue.Queue()
 
         self._load_config()
         self._build_shell()
@@ -2537,7 +2538,7 @@ class GravadorApp:
         self._refresh_ready_meta()
 
         self.update_banner_btn = tk.Label(
-            frame, text="", bg=ACCENT, fg=WHITE,
+            self.root, text="", bg=ACCENT, fg=WHITE,
             font=("Segoe UI", 8, "bold"), pady=6, cursor="hand2",
         )
         self.update_banner_btn.bind("<Button-1>", lambda e: self._on_banner_update_click())
@@ -2954,9 +2955,12 @@ class GravadorApp:
         status_lbl.configure(text="Consultando servidor de atualização...", fg=MUTED)
 
         def set_ui(fn):
+            self._ui_queue.put(fn)
+
+        def _safe_run(fn):
             try:
                 if parent_win.winfo_exists():
-                    parent_win.after(0, fn)
+                    fn()
             except tk.TclError:
                 pass
 
@@ -2968,7 +2972,7 @@ class GravadorApp:
                         self._update_busy = False
                         upd_btn.configure(state="normal", text="Atualizar")
                         status_lbl.configure(text=f"Você já está na versão atual (v{APP_VERSION}).", fg=TEXT)
-                    set_ui(on_latest)
+                    set_ui(lambda: _safe_run(on_latest))
                     return
 
                 def on_found():
@@ -2989,27 +2993,29 @@ class GravadorApp:
                     status_lbl.configure(text=f"Baixando v{info.version}...", fg=TEXT)
                     threading.Thread(target=download_worker, args=(info,), daemon=True).start()
 
-                set_ui(on_found)
-            except UpdateError as exc:
-                def on_err():
+                set_ui(lambda: _safe_run(on_found))
+            except Exception as exc:
+                err_msg = str(exc) or "Erro inesperado ao consultar atualização."
+                def on_err(m=err_msg):
                     self._update_busy = False
                     upd_btn.configure(state="normal", text="Atualizar")
-                    status_lbl.configure(text=str(exc), fg="#ff8f8f")
-                set_ui(on_err)
+                    status_lbl.configure(text=m, fg="#ff8f8f")
+                set_ui(lambda: _safe_run(on_err))
 
         def download_worker(info):
             def on_prog(pct):
-                set_ui(lambda p=pct: status_lbl.configure(text=f"Baixando v{info.version}... {p:.0f}%", fg=TEXT))
+                set_ui(lambda p=pct: _safe_run(lambda: status_lbl.configure(text=f"Baixando v{info.version}... {p:.0f}%", fg=TEXT)))
 
             try:
                 installer_path = download_installer(info, on_progress=on_prog)
-                set_ui(lambda: self._apply_installer_update(parent_win, status_lbl, installer_path, silent=True))
-            except UpdateError as exc:
-                def on_dl_err():
+                set_ui(lambda: _safe_run(lambda: self._apply_installer_update(parent_win, status_lbl, installer_path, silent=True)))
+            except Exception as exc:
+                err_msg = str(exc) or "Erro inesperado ao baixar atualização."
+                def on_dl_err(m=err_msg):
                     self._update_busy = False
                     upd_btn.configure(state="normal", text="Atualizar")
-                    status_lbl.configure(text=str(exc), fg="#ff8f8f")
-                set_ui(on_dl_err)
+                    status_lbl.configure(text=m, fg="#ff8f8f")
+                set_ui(lambda: _safe_run(on_dl_err))
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3022,10 +3028,9 @@ class GravadorApp:
             try:
                 info = fetch_update_manifest(manifest_url)
                 if is_newer_version(info.version, APP_VERSION):
-                    self.root.after(0, lambda i=info: self._show_update_banner(i))
-            except Exception:
-                # Checagem de startup e silenciosa para nao atrapalhar uso offline
-                pass
+                    self._ui_queue.put(lambda i=info: self._show_update_banner(i))
+            except Exception as exc:
+                log_error(f"Falha na checagem automatica de update: {exc}")
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -3035,7 +3040,7 @@ class GravadorApp:
             return
         self.update_banner_btn.configure(text=f"Atualizar para v{info.version}")
         if not self.update_banner_btn.winfo_manager():
-            self.update_banner_btn.pack(side="bottom", fill="x", pady=(0, 8))
+            self.update_banner_btn.pack(side="top", fill="x", padx=26, pady=(6, 0), before=self.container)
 
     def _on_banner_update_click(self):
         info = self._pending_update
@@ -3358,6 +3363,17 @@ class GravadorApp:
         threading.Thread(target=loop, daemon=True).start()
 
     def _tick(self):
+        # Drena callbacks de threads secundarias sempre na thread principal do Tkinter
+        while True:
+            try:
+                fn = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                fn()
+            except Exception as exc:
+                log_error(f"Erro em callback de UI: {exc}")
+
         if self.session and self.session.is_recording:
             elapsed = self.session.current_elapsed()
             sec = int(max(0, elapsed))
