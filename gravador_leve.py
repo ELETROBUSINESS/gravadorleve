@@ -79,7 +79,9 @@ MOD_NOREPEAT = 0x4000
 WM_HOTKEY = 0x0312
 WM_QUIT = 0x0012
 VK_P = 0x50
+VK_F9 = 0x78
 HOTKEY_PAUSE_ID = 1
+HOTKEY_RECORD_ID = 2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
 
@@ -2095,17 +2097,21 @@ class GravadorApp:
         self.root = root
         self.root.title("Gravador Leve")
         self.root.configure(bg=BG)
-        self.root.geometry("360x440")
-        self.root.minsize(360, 420)
+        wx, wy, ww, wh = get_work_area()
+        init_w = min(1040, max(420, ww - 80))
+        init_h = min(680, max(460, wh - 80))
+        pos_x = wx + (ww - init_w) // 2
+        pos_y = wy + (wh - init_h) // 2
+        self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
+        self.root.minsize(420, 460)
         self.root.resizable(True, True)
-        self.root.overrideredirect(True)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._fallback_minimized = False
         self._is_maximized = False
-        self._normal_geometry = "360x440"
+        self._normal_geometry = f"{init_w}x{init_h}+{pos_x}+{pos_y}"
         self._preview_photo = None
         self._last_preview_ts = 0.0
-        self._preview_active = False
+        self._preview_active = True
         self._app_icon_img = None
         self._apply_icon(self.root)
 
@@ -2167,24 +2173,16 @@ class GravadorApp:
         self._build_recording_view()
         self._build_saved_view()
         self._show_view("ready")
+        self._set_preview_visible(True)
 
         self.root.bind("<Unmap>", self._on_unmap)
         self.root.bind("<Map>", self._on_map)
-
-        # Centraliza na tela
-        self.root.update_idletasks()
-        sw = self.root.winfo_screenwidth()
-        sh = self.root.winfo_screenheight()
-        self.root.geometry(f"+{(sw - 360) // 2}+{(sh - 440) // 2}")
-        self._normal_geometry = self.root.geometry()
 
         self._start_preview_monitor()
         self._start_hotkey_listener()
         self._tick()
         atexit.register(self._force_cleanup)
 
-        # Permite aparecer na barra de tarefas mesmo com overrideredirect
-        self.root.after(10, self._setup_taskbar)
         # Checagem silenciosa de atualizacoes apos abrir a janela
         self.root.after(2000, self._check_update_in_background)
 
@@ -2221,12 +2219,7 @@ class GravadorApp:
                 pass
 
     def _on_map(self, event):
-        if event.widget is not self.root:
-            return
-        if self._fallback_minimized and self.root.state() == "normal":
-            self._fallback_minimized = False
-            self.root.overrideredirect(True)
-            self.root.after(10, self._setup_taskbar)
+        return
 
     def _minimize_window(self):
         if hasattr(self, "help_tooltip"):
@@ -2399,63 +2392,8 @@ class GravadorApp:
         self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
 
     def _build_shell(self):
-        self.titlebar = tk.Frame(self.root, bg=BG, height=44)
-        self.titlebar.pack(fill="x", padx=16, pady=(6, 0))
-        self.titlebar.bind("<Button-1>", self._start_drag)
-        self.titlebar.bind("<B1-Motion>", self._do_drag)
-
-        logo = tk.Canvas(self.titlebar, width=18, height=18, bg=BG, highlightthickness=0)
-        logo.create_line(2, 5, 13, 5, 5, 13, 16, 13, fill=ACCENT, width=2.2, capstyle="round", joinstyle="round")
-        logo.pack(side="left", pady=10)
-        logo.bind("<Button-1>", self._start_drag)
-        logo.bind("<B1-Motion>", self._do_drag)
-
-        title_lbl = tk.Label(
-            self.titlebar, text="Gravador Leve", bg=BG, fg=MUTED, font=("Segoe UI", 10)
-        )
-        title_lbl.pack(side="left", padx=(8, 6))
-        title_lbl.bind("<Button-1>", self._start_drag)
-        title_lbl.bind("<B1-Motion>", self._do_drag)
-
-        help_badge = tk.Label(
-            self.titlebar, text="?", bg=SURFACE, fg=MUTED,
-            font=("Segoe UI", 8, "bold"), width=2, cursor="hand2",
-        )
-        help_badge.pack(side="left", pady=10)
-        help_badge.bind("<Enter>", lambda e: help_badge.configure(fg=TEXT, bg=SURFACE_HOVER))
-        help_badge.bind("<Leave>", lambda e: help_badge.configure(fg=MUTED, bg=SURFACE))
-        self.help_tooltip = QualityTooltip(help_badge)
-
-        close_btn = tk.Label(
-            self.titlebar, text="✕", bg=BG, fg=MUTED,
-            font=("Segoe UI", 10), padx=6, cursor="hand2",
-        )
-        close_btn.pack(side="right")
-        close_btn.bind("<Button-1>", lambda e: self._on_close())
-        close_btn.bind("<Enter>", lambda e: close_btn.configure(fg=WHITE))
-        close_btn.bind("<Leave>", lambda e: close_btn.configure(fg=MUTED))
-
-        self.max_btn = tk.Label(
-            self.titlebar, text="□", bg=BG, fg=MUTED,
-            font=("Segoe UI", 10), padx=8, cursor="hand2",
-        )
-        self.max_btn.pack(side="right")
-        self.max_btn.bind("<Button-1>", lambda e: self._toggle_maximize())
-        self.max_btn.bind("<Enter>", lambda e: self.max_btn.configure(fg=WHITE))
-        self.max_btn.bind("<Leave>", lambda e: self.max_btn.configure(fg=MUTED))
-
-        min_btn = tk.Label(
-            self.titlebar, text="—", bg=BG, fg=MUTED,
-            font=("Segoe UI", 10), padx=8, cursor="hand2",
-        )
-        min_btn.pack(side="right")
-        min_btn.bind("<Button-1>", lambda e: self._minimize_window())
-        min_btn.bind("<Enter>", lambda e: min_btn.configure(fg=WHITE))
-        min_btn.bind("<Leave>", lambda e: min_btn.configure(fg=MUTED))
-
         self.container = tk.Frame(self.root, bg=BG)
         self.container.pack(fill="both", expand=True)
-
         self.views = {}
 
     def _build_ready_view(self):
@@ -2482,7 +2420,7 @@ class GravadorApp:
 
         # Linha principal inspirada no layout minimalista: tempo | botao Gravar | atalho
         self.ready_controls_row = tk.Frame(frame, bg=BG)
-        self.ready_controls_row.pack(pady=(34, 24))
+        self.ready_controls_row.pack(pady=(12, 16))
 
         self.ready_timer_lbl = tk.Label(
             self.ready_controls_row, text="00:00", bg=BG, fg=MUTED,
@@ -2508,8 +2446,8 @@ class GravadorApp:
         )
 
         self.ready_hotkey_lbl = tk.Label(
-            self.ready_controls_row, text="Ctrl+Shift+P", bg=BG, fg=MUTED,
-            font=("Segoe UI", 9),
+            self.ready_controls_row, text="F9", bg=BG, fg=MUTED,
+            font=("Segoe UI", 10),
         )
         self.ready_hotkey_lbl.pack(side="left", padx=(18, 0))
 
@@ -2613,7 +2551,7 @@ class GravadorApp:
         self.stop_canvas.bind("<Leave>", lambda e: self.stop_canvas.itemconfig(self.stop_square, fill=ACCENT))
 
         self.rec_hint = tk.Label(
-            frame, text="Ctrl + Shift + P para pausar", bg=BG, fg=MUTED, font=("Segoe UI", 8)
+            frame, text="F9 para parar  •  Ctrl + Shift + P para pausar", bg=BG, fg=MUTED, font=("Segoe UI", 8)
         )
         self.rec_hint.pack(pady=(0, 8))
 
@@ -3345,20 +3283,38 @@ class GravadorApp:
         self._show_view("ready")
         self._start_preview_monitor()
 
+    def _toggle_record_hotkey(self):
+        if self.busy:
+            return
+        if self.session and self.session.is_recording:
+            self._on_stop_click()
+        else:
+            self._on_start_click()
+
     def _start_hotkey_listener(self):
         def loop():
             self.hotkey_tid = ctypes.windll.kernel32.GetCurrentThreadId()
-            if not user32.RegisterHotKey(
+            reg_pause = user32.RegisterHotKey(
                 None, HOTKEY_PAUSE_ID, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, VK_P
-            ):
+            )
+            reg_rec = user32.RegisterHotKey(
+                None, HOTKEY_RECORD_ID, MOD_NOREPEAT, VK_F9
+            )
+            if not reg_pause and not reg_rec:
                 return
             msg = wintypes.MSG()
             try:
                 while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                    if msg.message == WM_HOTKEY and msg.wParam == HOTKEY_PAUSE_ID:
-                        self.root.after(0, self._toggle_pause)
+                    if msg.message == WM_HOTKEY:
+                        if msg.wParam == HOTKEY_PAUSE_ID:
+                            self._ui_queue.put(self._toggle_pause)
+                        elif msg.wParam == HOTKEY_RECORD_ID:
+                            self._ui_queue.put(self._toggle_record_hotkey)
             finally:
-                user32.UnregisterHotKey(None, HOTKEY_PAUSE_ID)
+                if reg_pause:
+                    user32.UnregisterHotKey(None, HOTKEY_PAUSE_ID)
+                if reg_rec:
+                    user32.UnregisterHotKey(None, HOTKEY_RECORD_ID)
 
         threading.Thread(target=loop, daemon=True).start()
 
