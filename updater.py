@@ -69,7 +69,7 @@ def fetch_update_manifest(manifest_url):
     )
     try:
         with urlopen(req, timeout=UPDATE_TIMEOUT_SEC) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = resp.read().decode("utf-8-sig", errors="replace")
     except HTTPError as exc:
         raise UpdateError(f"Servidor respondeu HTTP {exc.code} ao verificar atualização.") from exc
     except URLError as exc:

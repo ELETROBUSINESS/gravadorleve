@@ -91,7 +91,8 @@ $manifest = [ordered]@{
 }
 
 $ManifestPath = Join-Path $ProjectDir "installer_output\manifest.json"
-$manifest | ConvertTo-Json -Depth 4 | Set-Content -Path $ManifestPath -Encoding UTF8
+$manifestJson = $manifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($ManifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
 $sizeMb = [math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
 Write-Host "`n==> Release gerado com sucesso!" -ForegroundColor Green
