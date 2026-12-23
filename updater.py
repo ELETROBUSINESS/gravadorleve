@@ -160,7 +160,7 @@ def launch_installer(installer_path, silent=False):
     args = [installer_path]
     if silent:
         args.extend([
-            "/VERYSILENT",
+            "/SILENT",
             "/NORESTART",
             "/CLOSEAPPLICATIONS",
             "/FORCECLOSEAPPLICATIONS",

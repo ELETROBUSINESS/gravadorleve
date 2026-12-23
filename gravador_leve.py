@@ -56,6 +56,8 @@ LOG_PATH = os.path.join(APP_DATA_DIR, "gravador_erro.log")
 # Diagnostico de desempenho (pode ligar/desligar em Ajustes)
 DEFAULT_PERF_MONITOR = False
 PERF_INTERVAL_SEC = 2.0
+UPDATE_POLL_INTERVAL_MS = 300_000  # 5 minutos
+SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
 
 # Constantes Win32
 GWL_STYLE = -16
@@ -2165,6 +2167,9 @@ class GravadorApp:
         self.update_url_var = tk.StringVar(value=DEFAULT_UPDATE_MANIFEST_URL)
         self._update_busy = False
         self._pending_update = None
+        self._update_spinner_idx = 0
+        self._update_spinner_job = None
+        self._update_progress_pct = None
         self._ui_queue = queue.Queue()
 
         self._load_config()
@@ -2392,6 +2397,37 @@ class GravadorApp:
         self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
 
     def _build_shell(self):
+        # Header simples: apenas engrenagem no canto direito e pilula de update ao lado quando disponivel
+        self.app_header = tk.Frame(self.root, bg=BG, height=44)
+        self.app_header.pack(fill="x", padx=20, pady=(10, 0))
+
+        self.header_gear_btn = tk.Label(
+            self.app_header, text="⚙", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 12), width=3, pady=4, cursor="hand2",
+        )
+        self.header_gear_btn.pack(side="right")
+        self.header_gear_btn.bind("<Button-1>", lambda e: self._open_settings())
+        self.header_gear_btn.bind("<Enter>", lambda e: self.header_gear_btn.configure(bg=SURFACE_HOVER))
+        self.header_gear_btn.bind("<Leave>", lambda e: self.header_gear_btn.configure(bg=SURFACE))
+
+        self.update_pill = tk.Canvas(
+            self.app_header, width=152, height=32, bg=BG,
+            highlightthickness=0, cursor="hand2",
+        )
+        self._draw_pill(self.update_pill, 152, 32, ACCENT)
+        self.update_pill_text = self.update_pill.create_text(
+            76, 16, text="Atualizar", fill=WHITE, font=("Segoe UI", 9, "bold"),
+        )
+        self.update_pill.bind("<Button-1>", lambda e: self._on_banner_update_click())
+        self.update_pill.bind(
+            "<Enter>",
+            lambda e: None if self._update_busy else self._recolor_pill(self.update_pill, ACCENT_HOVER),
+        )
+        self.update_pill.bind(
+            "<Leave>",
+            lambda e: None if self._update_busy else self._recolor_pill(self.update_pill, ACCENT),
+        )
+
         self.container = tk.Frame(self.root, bg=BG)
         self.container.pack(fill="both", expand=True)
         self.views = {}
@@ -2475,14 +2511,6 @@ class GravadorApp:
         self.ready_meta_lbl.bind("<Button-1>", lambda e: self._open_settings())
         self._refresh_ready_meta()
 
-        self.update_banner_btn = tk.Label(
-            self.root, text="", bg=ACCENT, fg=WHITE,
-            font=("Segoe UI", 8, "bold"), pady=6, cursor="hand2",
-        )
-        self.update_banner_btn.bind("<Button-1>", lambda e: self._on_banner_update_click())
-        self.update_banner_btn.bind("<Enter>", lambda e: self.update_banner_btn.configure(bg=ACCENT_HOVER))
-        self.update_banner_btn.bind("<Leave>", lambda e: self.update_banner_btn.configure(bg=ACCENT))
-
         footer = tk.Frame(frame, bg=BG)
         footer.pack(side="bottom", fill="x", pady=(0, 10))
         self.folder_label = tk.Label(
@@ -2491,15 +2519,6 @@ class GravadorApp:
         self.folder_label.pack(side="left")
         self.folder_label.bind("<Button-1>", lambda e: self._open_settings())
         self._refresh_folder_label()
-
-        gear_btn = tk.Label(
-            footer, text="⚙", bg=SURFACE, fg=TEXT,
-            font=("Segoe UI", 11), width=3, pady=3, cursor="hand2",
-        )
-        gear_btn.pack(side="right")
-        gear_btn.bind("<Button-1>", lambda e: self._open_settings())
-        gear_btn.bind("<Enter>", lambda e: gear_btn.configure(bg=SURFACE_HOVER))
-        gear_btn.bind("<Leave>", lambda e: gear_btn.configure(bg=SURFACE))
 
         if not self.ffmpeg_bin:
             self.folder_label.configure(text="FFmpeg não encontrado", fg=ACCENT)
@@ -2958,8 +2977,14 @@ class GravadorApp:
         threading.Thread(target=worker, daemon=True).start()
 
     def _check_update_in_background(self):
+        # Agenda a proxima verificacao periodica para detectar novas versoes mesmo com o app aberto
+        try:
+            self.root.after(UPDATE_POLL_INTERVAL_MS, self._check_update_in_background)
+        except tk.TclError:
+            return
+
         manifest_url = (self.update_url_var.get() or DEFAULT_UPDATE_MANIFEST_URL).strip()
-        if not manifest_url or self._update_busy:
+        if not manifest_url or self._update_busy or self.session:
             return
 
         def worker():
@@ -2974,11 +2999,34 @@ class GravadorApp:
 
     def _show_update_banner(self, info):
         self._pending_update = info
-        if not hasattr(self, "update_banner_btn"):
+        if not hasattr(self, "update_pill") or self._update_busy:
             return
-        self.update_banner_btn.configure(text=f"Atualizar para v{info.version}")
-        if not self.update_banner_btn.winfo_manager():
-            self.update_banner_btn.pack(side="top", fill="x", padx=26, pady=(6, 0), before=self.container)
+        self._recolor_pill(self.update_pill, ACCENT)
+        self.update_pill.itemconfig(self.update_pill_text, text=f"Atualizar v{info.version}", fill=WHITE)
+        self.update_pill.configure(cursor="hand2")
+        if not self.update_pill.winfo_manager():
+            self.update_pill.pack(side="right", padx=(0, 10), before=self.header_gear_btn)
+
+    def _tick_update_spinner(self):
+        if not self._update_busy or not hasattr(self, "update_pill"):
+            self._update_spinner_job = None
+            return
+        glyph = SPINNER_FRAMES[self._update_spinner_idx % len(SPINNER_FRAMES)]
+        self._update_spinner_idx += 1
+        if self._update_progress_pct is not None:
+            txt = f"{glyph} Atualizando... {self._update_progress_pct:.0f}%"
+        else:
+            txt = f"{glyph} Atualizando..."
+        self.update_pill.itemconfig(self.update_pill_text, text=txt, fill=TEXT)
+        self._update_spinner_job = self.root.after(100, self._tick_update_spinner)
+
+    def _stop_update_spinner(self):
+        if self._update_spinner_job:
+            try:
+                self.root.after_cancel(self._update_spinner_job)
+            except Exception:
+                pass
+            self._update_spinner_job = None
 
     def _on_banner_update_click(self):
         info = self._pending_update
@@ -2992,51 +3040,47 @@ class GravadorApp:
             )
             return
 
-        notes = f"\n\nNovidades:\n{info.notes}" if info.notes else ""
-        confirm = messagebox.askyesno(
-            "Atualização disponível",
-            f"Nova versão encontrada: v{info.version}\n"
-            f"Versão instalada: v{APP_VERSION}{notes}\n\n"
-            "Deseja baixar e instalar agora?",
-            parent=self.root,
-        )
-        if not confirm:
-            return
-
+        # Sem popup de confirmacao: inicia o download diretamente em estado cinza + spinner
         self._update_busy = True
-        self.update_banner_btn.configure(text=f"Baixando v{info.version}...")
+        self._update_progress_pct = 0.0
+        self._update_spinner_idx = 0
+        self._recolor_pill(self.update_pill, "#2A2A32")
+        self.update_pill.configure(cursor="arrow")
+        self._tick_update_spinner()
 
         def download_worker():
             def on_prog(pct):
-                self.root.after(
-                    0,
-                    lambda p=pct: self.update_banner_btn.configure(
-                        text=f"Baixando v{info.version}... {p:.0f}%"
-                    ),
-                )
+                self._ui_queue.put(lambda p=pct: setattr(self, "_update_progress_pct", p))
 
             try:
                 installer_path = download_installer(info, on_progress=on_prog)
-                self.root.after(0, lambda: self._apply_banner_update(installer_path))
-            except UpdateError as exc:
-                self.root.after(0, lambda e=exc: self._on_banner_update_error(e, info))
+                self._ui_queue.put(lambda: self._apply_banner_update(installer_path))
+            except Exception as exc:
+                self._ui_queue.put(lambda e=exc: self._on_banner_update_error(e, info))
 
         threading.Thread(target=download_worker, daemon=True).start()
 
     def _apply_banner_update(self, installer_path):
         try:
             launch_installer(installer_path, silent=True)
-            self.update_banner_btn.configure(text="Instalando atualização...")
+            self._stop_update_spinner()
+            self.update_pill.itemconfig(self.update_pill_text, text="Instalando...", fill=TEXT)
             self._update_busy = False
-            self.root.after(400, self._on_close)
-        except UpdateError as exc:
+            self.root.after(250, self._on_close)
+        except Exception as exc:
+            self._stop_update_spinner()
             self._update_busy = False
-            self.update_banner_btn.configure(text="Tentar atualizar novamente")
+            self._recolor_pill(self.update_pill, ACCENT)
+            self.update_pill.configure(cursor="hand2")
+            self.update_pill.itemconfig(self.update_pill_text, text="Tentar novamente", fill=WHITE)
             messagebox.showerror("Erro ao atualizar", str(exc), parent=self.root)
 
     def _on_banner_update_error(self, exc, info):
+        self._stop_update_spinner()
         self._update_busy = False
-        self.update_banner_btn.configure(text=f"Atualizar para v{info.version}")
+        self._recolor_pill(self.update_pill, ACCENT)
+        self.update_pill.configure(cursor="hand2")
+        self.update_pill.itemconfig(self.update_pill_text, text=f"Atualizar v{info.version}", fill=WHITE)
         messagebox.showerror("Erro ao baixar atualização", str(exc), parent=self.root)
 
     def _apply_installer_update(self, parent_win, status_lbl, installer_path, silent=False):
