@@ -32,6 +32,10 @@ Ideal para aulas, tutoriais, apresentações e jogos.
 
 ---
 
+<p align="center">
+  <img src="src/banner-gravador-leve.png" alt="Gravador Leve: abriu, gravou" width="100%" />
+</p>
+
 ## Qualidades disponíveis
 
 | Modo | Resolução | Fluidez |
