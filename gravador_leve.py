@@ -25,8 +25,12 @@ import pyaudiowpatch as pyaudio
 from profile_avatar import (
     AVATAR_FILENAME_LG,
     AVATAR_FILENAME_SM,
+    OVERLAY_POSITIONS,
+    OVERLAY_SIZES,
     build_profile_avatars,
+    build_profile_overlay_png,
     clear_profile_avatars,
+    clear_profile_overlay,
     profile_initials,
 )
 from screen_preview import ScreenPreviewCapturer, get_work_area
@@ -1195,6 +1199,8 @@ class RecordingSession:
         mic_enhance=True,
         perf_sampler=None,
         baseline_rows=None,
+        profile_overlay_path=None,
+        profile_pos="Inferior esquerdo",
     ):
         self.ffmpeg_bin = ffmpeg_bin
         self.monitor_idx = monitor_idx
@@ -1205,6 +1211,8 @@ class RecordingSession:
         self.mic_enhance = bool(mic_enhance)
         self.perf_sampler = perf_sampler
         self.baseline_rows = baseline_rows or []
+        self.profile_overlay_path = profile_overlay_path if (profile_overlay_path and os.path.isfile(profile_overlay_path)) else None
+        self.profile_pos = profile_pos if profile_pos in OVERLAY_POSITIONS else "Inferior esquerdo"
         self.tmp_dir = tempfile.mkdtemp(prefix="gravador_leve_")
 
         self.pa = None
@@ -1401,20 +1409,50 @@ class RecordingSession:
 
         queue_args = ["-thread_queue_size", "1024"] if probe_input_thread_queue_size(self.ffmpeg_bin) else []
         if self.use_ddagrab:
-            input_args = [
+            video_in = [
                 *queue_args,
                 "-f", "lavfi",
                 "-i", f"ddagrab=output_idx={self.monitor_idx}:framerate={self.fps}:draw_mouse=1",
-                "-vf", f"hwdownload,format=bgra,{scale_pad}",
             ]
+            pre_vf = f"hwdownload,format=bgra,{scale_pad}"
         else:
-            input_args = [
+            video_in = [
                 *queue_args,
                 "-f", "gdigrab",
                 "-framerate", str(self.fps),
                 "-draw_mouse", "1",
                 "-i", "desktop",
-                "-vf", scale_pad,
+            ]
+            pre_vf = scale_pad
+
+        if self.profile_overlay_path and os.path.isfile(self.profile_overlay_path):
+            margin = 24
+            pos_map = {
+                "Superior esquerdo": f"{margin}:{margin}",
+                "Superior direito": f"W-w-{margin}:{margin}",
+                "Inferior esquerdo": f"{margin}:H-h-{margin}",
+                "Inferior direito": f"W-w-{margin}:H-h-{margin}",
+            }
+            xy = pos_map.get(self.profile_pos, f"{margin}:H-h-{margin}")
+            if self.native_res and self.native_res == (self.w, self.h):
+                base_chain = "hwdownload,format=bgra" if self.use_ddagrab else "null"
+            else:
+                base_scale = (
+                    f"scale={self.w}:{self.h}:force_original_aspect_ratio=decrease:flags=fast_bilinear,"
+                    f"pad={self.w}:{self.h}:(ow-iw)/2:(oh-ih)/2"
+                )
+                base_chain = f"hwdownload,format=bgra,{base_scale}" if self.use_ddagrab else base_scale
+            fc = f"[0:v]{base_chain}[bg];[bg][1:v]overlay={xy}:format=auto,format={self.pix_fmt}[out]"
+            input_args = [
+                *video_in,
+                "-i", self.profile_overlay_path,
+                "-filter_complex", fc,
+                "-map", "[out]",
+            ]
+        else:
+            input_args = [
+                *video_in,
+                "-vf", pre_vf,
             ]
 
         gop = str(max(30, int(self.fps) * 2))
@@ -1897,9 +1935,9 @@ class RecordingSession:
 
 
 class PauseBadge(tk.Toplevel):
-    """Badge opaca flutuante (evita custo de composicao translucida sobre jogos)."""
+    """Badge opaca flutuante minimalista (apenas indicador + contador de tempo)."""
 
-    def __init__(self, master, on_toggle_pause):
+    def __init__(self, master, on_toggle_pause=None, position="Superior direito"):
         super().__init__(master)
         self.on_toggle_pause = on_toggle_pause
         self._drag_x = 0
@@ -1926,26 +1964,23 @@ class PauseBadge(tk.Toplevel):
         )
         self.timer_label.pack(side="left")
 
-        sep = tk.Frame(inner, bg=BORDER, width=1, height=16)
-        sep.pack(side="left", padx=9)
-
-        self.pause_btn = tk.Label(
-            inner, text="Pausar", bg=SURFACE_HOVER, fg=TEXT,
-            font=("Segoe UI", 9), padx=8, pady=2, cursor="hand2",
-        )
-        self.pause_btn.pack(side="left")
-        self.pause_btn.bind("<Button-1>", self._handle_click)
-        self.pause_btn.bind("<Enter>", lambda e: self.pause_btn.configure(bg="#2A2A32"))
-        self.pause_btn.bind("<Leave>", lambda e: self.pause_btn.configure(bg=SURFACE_HOVER))
-
         for w in (inner, self.dot_canvas, self.timer_label):
             w.bind("<Button-1>", self._start_drag)
             w.bind("<B1-Motion>", self._do_drag)
 
         self.update_idletasks()
-        sw = self.winfo_screenwidth()
-        w = self.winfo_reqwidth()
-        self.geometry(f"+{sw - w - 20}+20")
+        wx, wy, ww, wh = get_work_area()
+        bw = self.winfo_reqwidth()
+        bh = self.winfo_reqheight()
+        margin = 20
+        coords = {
+            "Superior esquerdo": (wx + margin, wy + margin),
+            "Superior direito": (wx + ww - bw - margin, wy + margin),
+            "Inferior esquerdo": (wx + margin, wy + wh - bh - margin),
+            "Inferior direito": (wx + ww - bw - margin, wy + wh - bh - margin),
+        }
+        px, py = coords.get(position, coords["Superior direito"])
+        self.geometry(f"+{px}+{py}")
 
         try:
             hwnd = user32.GetParent(self.winfo_id()) or self.winfo_id()
@@ -1958,13 +1993,8 @@ class PauseBadge(tk.Toplevel):
         except Exception:
             pass
 
-    def _handle_click(self, _event=None):
-        self.on_toggle_pause()
-        return "break"
-
-    def set_status(self, text):
+    def set_status(self, _text):
         self._last_paused = None
-        self.pause_btn.configure(text=text)
 
     def _start_drag(self, event):
         self._drag_x = event.x_root - self.winfo_x()
@@ -1982,12 +2012,7 @@ class PauseBadge(tk.Toplevel):
             self.timer_label.configure(text=format_time(sec))
         if paused != self._last_paused:
             self._last_paused = paused
-            if paused:
-                self.dot_canvas.itemconfig(self.dot_id, fill=BADGE_MUTED)
-                self.pause_btn.configure(text="Retomar")
-            else:
-                self.dot_canvas.itemconfig(self.dot_id, fill=ACCENT)
-                self.pause_btn.configure(text="Pausar")
+            self.dot_canvas.itemconfig(self.dot_id, fill=BADGE_MUTED if paused else ACCENT)
 
 
 def apply_dark_titlebar(window):
@@ -2272,8 +2297,14 @@ class GravadorApp:
         self.perf_monitor_var = tk.BooleanVar(value=DEFAULT_PERF_MONITOR)
         self.profile_name_var = tk.StringVar(value="")
         self.show_profile_var = tk.BooleanVar(value=True)
+        self.show_profile_in_video_var = tk.BooleanVar(value=True)
+        self.profile_pos_var = tk.StringVar(value="Inferior esquerdo")
+        self.profile_size_var = tk.StringVar(value="Médio")
+        self.badge_pos_var = tk.StringVar(value="Superior direito")
         self._avatar_lg_photo = None
         self._avatar_sm_photo = None
+        self._overlay_preview_photo = None
+        self._profile_overlay_path = None
         self.update_url_var = tk.StringVar(value=DEFAULT_UPDATE_MANIFEST_URL)
         self._update_busy = False
         self._pending_update = None
@@ -2324,6 +2355,7 @@ class GravadorApp:
             self._ui_queue.put(self._start_preview_monitor)
 
         threading.Thread(target=init_audio, daemon=True).start()
+        self.root.after(200, self._rebuild_profile_overlay)
 
     def _on_unmap(self, event):
         if event.widget is self.root and hasattr(self, "help_tooltip"):
@@ -2435,6 +2467,14 @@ class GravadorApp:
                 self.profile_name_var.set(prof_name.strip()[:24])
             if isinstance(cfg.get("show_profile"), bool):
                 self.show_profile_var.set(cfg["show_profile"])
+            if isinstance(cfg.get("show_profile_in_video"), bool):
+                self.show_profile_in_video_var.set(cfg["show_profile_in_video"])
+            if cfg.get("profile_pos") in OVERLAY_POSITIONS:
+                self.profile_pos_var.set(cfg["profile_pos"])
+            if cfg.get("profile_size") in OVERLAY_SIZES:
+                self.profile_size_var.set(cfg["profile_size"])
+            if cfg.get("badge_pos") in OVERLAY_POSITIONS:
+                self.badge_pos_var.set(cfg["badge_pos"])
             update_url = cfg.get("update_url")
             if isinstance(update_url, str):
                 self.update_url_var.set(update_url.strip())
@@ -2456,6 +2496,10 @@ class GravadorApp:
                 "perf_monitor": bool(self.perf_monitor_var.get()),
                 "profile_name": self.profile_name_var.get().strip()[:24],
                 "show_profile": bool(self.show_profile_var.get()),
+                "show_profile_in_video": bool(self.show_profile_in_video_var.get()),
+                "profile_pos": self.profile_pos_var.get(),
+                "profile_size": self.profile_size_var.get(),
+                "badge_pos": self.badge_pos_var.get(),
                 "update_url": self.update_url_var.get().strip(),
             }
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -2566,6 +2610,8 @@ class GravadorApp:
         if hasattr(self, "preview_res_bg_id") and hasattr(self, "preview_res_txt_id"):
             self.preview_canvas.tag_raise(self.preview_res_bg_id)
             self.preview_canvas.tag_raise(self.preview_res_txt_id)
+        if hasattr(self, "preview_profile_id"):
+            self.preview_canvas.tag_raise(self.preview_profile_id)
 
     def _do_drag(self, event):
         if self._is_maximized:
@@ -2669,6 +2715,9 @@ class GravadorApp:
         self.preview_res_txt_id = self.preview_canvas.create_text(
             0, 0, text="", fill=MUTED, font=("Consolas", 8), anchor="se",
         )
+        self.preview_profile_id = self.preview_canvas.create_image(
+            0, 0, anchor="sw", state="hidden",
+        )
         self.preview_canvas.bind("<Configure>", self._on_preview_configure)
 
         # Barras verticais minimalistas ao lado da previa (Mic e PC)
@@ -2741,6 +2790,32 @@ class GravadorApp:
         if self._preview_img_id:
             self.preview_canvas.coords(self._preview_img_id, w // 2, h // 2)
         self._layout_preview_badge(w, h)
+        self._layout_preview_profile(w, h)
+
+    def _layout_preview_profile(self, w=None, h=None):
+        if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_profile_id"):
+            return
+        if w is None or h is None:
+            w = max(1, int(self.preview_canvas.winfo_width()))
+            h = max(1, int(self.preview_canvas.winfo_height()))
+        show = bool(self.show_profile_in_video_var.get()) and bool(self._overlay_preview_photo)
+        if not show:
+            self.preview_canvas.itemconfigure(self.preview_profile_id, state="hidden")
+            return
+        pad = 14
+        pos = self.profile_pos_var.get()
+        pos_map = {
+            "Superior esquerdo": (pad, pad, "nw"),
+            "Superior direito": (w - pad, pad, "ne"),
+            "Inferior esquerdo": (pad, h - pad, "sw"),
+            "Inferior direito": (w - pad, h - pad, "se"),
+        }
+        x, y, anc = pos_map.get(pos, (pad, h - pad, "sw"))
+        self.preview_canvas.coords(self.preview_profile_id, x, y)
+        self.preview_canvas.itemconfigure(
+            self.preview_profile_id, image=self._overlay_preview_photo, anchor=anc, state="normal"
+        )
+        self.preview_canvas.tag_raise(self.preview_profile_id)
 
     def _layout_preview_badge(self, w=None, h=None):
         if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_res_txt_id"):
@@ -2966,6 +3041,24 @@ class GravadorApp:
         except Exception:
             return None
 
+    def _rebuild_profile_overlay(self):
+        if not self.ffmpeg_bin:
+            return
+        name = self.profile_name_var.get().strip()[:24]
+        size_key = self.profile_size_var.get()
+        try:
+            path = build_profile_overlay_png(self.ffmpeg_bin, name, APP_DATA_DIR, size_key)
+            self._profile_overlay_path = path
+            if path and os.path.isfile(path):
+                self._overlay_preview_photo = tk.PhotoImage(file=path)
+            else:
+                self._overlay_preview_photo = None
+        except Exception as exc:
+            log_error(f"Erro ao gerar overlay do perfil: {exc}")
+            self._profile_overlay_path = None
+            self._overlay_preview_photo = None
+        self._layout_preview_profile()
+
     def _refresh_profile_ui(self, editor_canvas=None):
         name = self.profile_name_var.get().strip()[:24]
         initials = profile_initials(name)
@@ -3010,7 +3103,7 @@ class GravadorApp:
         win = tk.Toplevel(self.root)
         win.title("Ajustes")
         win.configure(bg=BG)
-        win.geometry("360x605")
+        win.geometry("360x705")
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
@@ -3023,7 +3116,7 @@ class GravadorApp:
 
         # Bloco fixo de Perfil (foto circular 64x64 + nome)
         profile_box = tk.Frame(
-            body, bg=SURFACE, height=118, padx=12, pady=10,
+            body, bg=SURFACE, height=192, padx=12, pady=10,
             highlightbackground=BORDER, highlightthickness=1,
         )
         profile_box.pack(fill="x", pady=(0, 14))
@@ -3065,6 +3158,7 @@ class GravadorApp:
                 return
             try:
                 build_profile_avatars(self.ffmpeg_bin, chosen, APP_DATA_DIR)
+                self._rebuild_profile_overlay()
                 self._refresh_profile_ui(editor_avatar)
                 self._save_config()
             except Exception as exc:
@@ -3072,6 +3166,7 @@ class GravadorApp:
 
         def remove_photo():
             clear_profile_avatars(APP_DATA_DIR)
+            self._rebuild_profile_overlay()
             self._refresh_profile_ui(editor_avatar)
             self._save_config()
 
@@ -3087,7 +3182,7 @@ class GravadorApp:
         ).pack(side="left", padx=(6, 0))
 
         prof_toggle_row = tk.Frame(profile_box, bg=SURFACE)
-        prof_toggle_row.pack(fill="x", pady=(8, 0))
+        prof_toggle_row.pack(fill="x", pady=(8, 4))
         tk.Label(
             prof_toggle_row, text="Exibir perfil na header", bg=SURFACE, fg=MUTED,
             font=("Segoe UI", 8),
@@ -3096,6 +3191,32 @@ class GravadorApp:
             prof_toggle_row, self.show_profile_var,
             command=lambda: (self._refresh_profile_ui(editor_avatar), self._save_config()),
         ).pack(side="right")
+
+        prof_vid_row = tk.Frame(profile_box, bg=SURFACE)
+        prof_vid_row.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            prof_vid_row, text="Gravar perfil no vídeo", bg=SURFACE, fg=MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+        ToggleSwitch(
+            prof_vid_row, self.show_profile_in_video_var,
+            command=lambda: (self._layout_preview_profile(), self._save_config()),
+        ).pack(side="right")
+
+        prof_pos_row = tk.Frame(profile_box, bg=SURFACE)
+        prof_pos_row.pack(fill="x")
+        pos_cb = ttk.Combobox(
+            prof_pos_row, textvariable=self.profile_pos_var,
+            values=list(OVERLAY_POSITIONS), state="readonly", width=18,
+        )
+        pos_cb.pack(side="left", fill="x", expand=True)
+        pos_cb.bind("<<ComboboxSelected>>", lambda e: (self._layout_preview_profile(), self._save_config()))
+        size_cb = ttk.Combobox(
+            prof_pos_row, textvariable=self.profile_size_var,
+            values=list(OVERLAY_SIZES.keys()), state="readonly", width=9,
+        )
+        size_cb.pack(side="left", padx=(6, 0))
+        size_cb.bind("<<ComboboxSelected>>", lambda e: (self._rebuild_profile_overlay(), self._save_config()))
 
         self._refresh_profile_ui(editor_avatar)
 
@@ -3165,11 +3286,19 @@ class GravadorApp:
         ).pack(fill="x", pady=(4, 12))
 
         tk.Checkbutton(
-            body, text="Mostrar badge flutuante ao gravar",
+            body, text="Mostrar contador de tempo flutuante",
             variable=self.show_badge_var,
             bg=BG, fg=TEXT, activebackground=BG, activeforeground=WHITE,
             selectcolor=SURFACE, font=("Segoe UI", 9),
         ).pack(anchor="w", pady=(0, 4))
+
+        badge_pos_row = tk.Frame(body, bg=BG)
+        badge_pos_row.pack(fill="x", pady=(0, 8))
+        tk.Label(badge_pos_row, text="Posição do contador", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(side="left")
+        ttk.Combobox(
+            badge_pos_row, textvariable=self.badge_pos_var,
+            values=list(OVERLAY_POSITIONS), state="readonly", width=18,
+        ).pack(side="right")
 
         perf_row = tk.Frame(body, bg=BG)
         perf_row.pack(fill="x", pady=(6, 14))
@@ -3193,6 +3322,7 @@ class GravadorApp:
         ToggleSwitch(perf_row, self.perf_monitor_var, command=on_perf_toggle).pack(side="right")
 
         def close_and_save():
+            self._rebuild_profile_overlay()
             self._refresh_folder_label()
             self._refresh_ready_meta()
             self._refresh_profile_ui()
@@ -3496,6 +3626,13 @@ class GravadorApp:
         use_perf = bool(self.perf_monitor_var.get())
         baseline_copy = list(self._baseline_samples) if use_perf else []
 
+        overlay_path = None
+        if self.show_profile_in_video_var.get():
+            if not self._profile_overlay_path or not os.path.isfile(self._profile_overlay_path):
+                self._rebuild_profile_overlay()
+            overlay_path = self._profile_overlay_path
+        profile_pos = self.profile_pos_var.get()
+
         def worker():
             sess = None
             try:
@@ -3505,6 +3642,8 @@ class GravadorApp:
                     mic_enhance=mic_enhance,
                     perf_sampler=(self.sampler or WinMetricsSampler()) if use_perf else None,
                     baseline_rows=baseline_copy,
+                    profile_overlay_path=overlay_path,
+                    profile_pos=profile_pos,
                 )
                 summary = sess.prepare()
                 sess.start_segment()
@@ -3524,7 +3663,7 @@ class GravadorApp:
         self.rec_dot.itemconfig(self.rec_dot_id, fill=ACCENT)
         self.rec_hint.configure(text=f"{summary}  •  Ctrl+Shift+P pausa")
         if self.show_badge_var.get():
-            self.badge = PauseBadge(self.root, self._toggle_pause)
+            self.badge = PauseBadge(self.root, self._toggle_pause, position=self.badge_pos_var.get())
 
     def _on_start_error(self, msg):
         self.busy = False
