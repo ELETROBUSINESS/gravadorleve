@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Captura leve de previa de monitor via Win32 GDI sem dependencias externas."""
+"""Captura leve de previa de monitor via Win32 GDI com reuso de buffers."""
 
 import ctypes
 from ctypes import wintypes
@@ -82,73 +82,110 @@ def get_monitor_rects():
     return rects
 
 
-def capture_monitor_ppm(monitor_idx=0, max_width=800, max_height=450):
-    """Captura o monitor indicado, redimensiona em GDI e retorna (ppm_bytes, w, h) ou None."""
-    rects = get_monitor_rects()
-    idx = monitor_idx if 0 <= monitor_idx < len(rects) else 0
-    sx, sy, sw, sh = rects[idx]
-    if sw <= 0 or sh <= 0:
-        return None
+class ScreenPreviewCapturer:
+    """Mantem DC, bitmap e buffer reutilizaveis para reduzir latencia da previa."""
 
-    scale = min(max_width / sw, max_height / sh, 1.0)
-    tw = max(16, int(sw * scale))
-    th = max(16, int(sh * scale))
+    def __init__(self):
+        self._src_dc = None
+        self._mem_dc = None
+        self._hbmp = None
+        self._old_obj = None
+        self._tw = 0
+        self._th = 0
+        self._bgra = None
+        self._rgb = None
+        self._header = b""
+        self._bmi = BITMAPINFO()
+        self._bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
+        self._bmi.bmiHeader.biPlanes = 1
+        self._bmi.bmiHeader.biBitCount = 32
+        self._bmi.bmiHeader.biCompression = BI_RGB
 
-    src_dc = None
-    mem_dc = None
-    hbmp = None
-    old_obj = None
-    try:
-        src_dc = user32.GetDC(None)
-        if not src_dc:
-            return None
-        mem_dc = gdi32.CreateCompatibleDC(src_dc)
-        if not mem_dc:
-            return None
-        hbmp = gdi32.CreateCompatibleBitmap(src_dc, tw, th)
-        if not hbmp:
-            return None
-        old_obj = gdi32.SelectObject(mem_dc, hbmp)
+    def _ensure_buffers(self, tw, th):
+        if self._src_dc and self._mem_dc and self._hbmp and self._tw == tw and self._th == th:
+            return True
+        self.close()
+        self._src_dc = user32.GetDC(None)
+        if not self._src_dc:
+            return False
+        self._mem_dc = gdi32.CreateCompatibleDC(self._src_dc)
+        if not self._mem_dc:
+            self.close()
+            return False
+        self._hbmp = gdi32.CreateCompatibleBitmap(self._src_dc, tw, th)
+        if not self._hbmp:
+            self.close()
+            return False
+        self._old_obj = gdi32.SelectObject(self._mem_dc, self._hbmp)
+        gdi32.SetStretchBltMode(self._mem_dc, COLORONCOLOR)
+        self._bmi.bmiHeader.biWidth = tw
+        self._bmi.bmiHeader.biHeight = -th
+        self._bgra = (ctypes.c_ubyte * (tw * th * 4))()
+        self._rgb = bytearray(tw * th * 3)
+        self._header = f"P6\n{tw} {th}\n255\n".encode("ascii")
+        self._tw = tw
+        self._th = th
+        return True
 
-        gdi32.SetStretchBltMode(mem_dc, COLORONCOLOR)
+    def capture_ppm(self, monitor_idx=0, max_width=960, max_height=540):
+        rects = get_monitor_rects()
+        idx = monitor_idx if 0 <= monitor_idx < len(rects) else 0
+        sx, sy, sw, sh = rects[idx]
+        if sw <= 0 or sh <= 0:
+            return None
+
+        scale = min(max_width / sw, max_height / sh, 1.0)
+        tw = max(16, int(sw * scale))
+        th = max(16, int(sh * scale))
+
+        if not self._ensure_buffers(tw, th):
+            return None
+
         ok = gdi32.StretchBlt(
-            mem_dc, 0, 0, tw, th,
-            src_dc, sx, sy, sw, sh,
+            self._mem_dc, 0, 0, tw, th,
+            self._src_dc, sx, sy, sw, sh,
             SRCCOPY | CAPTUREBLT,
         )
         if not ok:
             return None
 
-        bmi = BITMAPINFO()
-        bmi.bmiHeader.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-        bmi.bmiHeader.biWidth = tw
-        bmi.bmiHeader.biHeight = -th  # top-down
-        bmi.bmiHeader.biPlanes = 1
-        bmi.bmiHeader.biBitCount = 32
-        bmi.bmiHeader.biCompression = BI_RGB
-
-        buf_size = tw * th * 4
-        bgra = (ctypes.c_ubyte * buf_size)()
-        lines = gdi32.GetDIBits(mem_dc, hbmp, 0, th, bgra, ctypes.byref(bmi), DIB_RGB_COLORS)
+        lines = gdi32.GetDIBits(
+            self._mem_dc, self._hbmp, 0, th, self._bgra, ctypes.byref(self._bmi), DIB_RGB_COLORS
+        )
         if lines != th:
             return None
 
-        raw = memoryview(bgra).tobytes()
-        rgb = bytearray(tw * th * 3)
+        raw = memoryview(self._bgra).tobytes()
+        rgb = self._rgb
         rgb[0::3] = raw[2::4]
         rgb[1::3] = raw[1::4]
         rgb[2::3] = raw[0::4]
+        return self._header + bytes(rgb), tw, th
 
-        header = f"P6\n{tw} {th}\n255\n".encode("ascii")
-        return header + bytes(rgb), tw, th
-    except Exception:
-        return None
+    def close(self):
+        if self._mem_dc and self._old_obj:
+            gdi32.SelectObject(self._mem_dc, self._old_obj)
+            self._old_obj = None
+        if self._hbmp:
+            gdi32.DeleteObject(self._hbmp)
+            self._hbmp = None
+        if self._mem_dc:
+            gdi32.DeleteDC(self._mem_dc)
+            self._mem_dc = None
+        if self._src_dc:
+            user32.ReleaseDC(None, self._src_dc)
+            self._src_dc = None
+        self._tw = 0
+        self._th = 0
+        self._bgra = None
+        self._rgb = None
+        self._header = b""
+
+
+def capture_monitor_ppm(monitor_idx=0, max_width=800, max_height=450):
+    """Helper stateless para chamadas pontuais."""
+    cap = ScreenPreviewCapturer()
+    try:
+        return cap.capture_ppm(monitor_idx, max_width, max_height)
     finally:
-        if mem_dc and old_obj:
-            gdi32.SelectObject(mem_dc, old_obj)
-        if hbmp:
-            gdi32.DeleteObject(hbmp)
-        if mem_dc:
-            gdi32.DeleteDC(mem_dc)
-        if src_dc:
-            user32.ReleaseDC(None, src_dc)
+        cap.close()

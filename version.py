@@ -3,7 +3,7 @@
 
 APP_NAME = "Gravador Leve"
 APP_EXE_NAME = "GravadorLeve"
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
 APP_PUBLISHER = "Gravador Leve"
 APP_DESCRIPTION = "Gravador de tela leve com captura de audio WASAPI"
 
