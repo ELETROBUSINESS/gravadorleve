@@ -12,9 +12,26 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=[],
+    excludes=[
+        'unittest',
+        'pydoc',
+        'doctest',
+        'sqlite3',
+        'xmlrpc',
+        'pdb',
+        'bdb',
+        'difflib',
+        'ftplib',
+        'imaplib',
+        'poplib',
+        'smtplib',
+        'telnetlib',
+        'turtle',
+        'tkinter.test',
+        'test',
+    ],
     noarchive=False,
-    optimize=0,
+    optimize=1,
 )
 pyz = PYZ(a.pure)
 

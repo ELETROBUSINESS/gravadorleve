@@ -2190,22 +2190,13 @@ class GravadorApp:
         self._apply_icon(self.root)
         apply_dark_titlebar(self.root)
 
-        cleanup_stale_temp_dirs()
-
         self._drag_x = 0
         self._drag_y = 0
         self._last_rec_sec = -1
         self._last_rec_live_text = ""
 
-        auto_editor_dirs = (
-            AUTO_EDITOR_DIR,
-            os.path.join(AUTO_EDITOR_DIR, "dist"),
-        )
-        self.ffmpeg_bin = (
-            find_binary("ffmpeg.exe", extra_dirs=auto_editor_dirs)
-            or find_binary("ffmpeg", extra_dirs=auto_editor_dirs)
-        )
-        self.editor_path = find_binary("AutoEditor.exe", extra_dirs=auto_editor_dirs)
+        self.ffmpeg_bin = None
+        self.editor_path = None
 
         self.session = None
         self.badge = None
@@ -2219,7 +2210,7 @@ class GravadorApp:
         self.preview_mic = None
         self.preview_sys = None
 
-        self.sampler = WinMetricsSampler()
+        self.sampler = None
         self._baseline_samples = deque(maxlen=5)
         self._last_baseline_ts = 0.0
 
@@ -2256,14 +2247,37 @@ class GravadorApp:
         self.root.bind("<Unmap>", self._on_unmap)
         self.root.bind("<Map>", self._on_map)
 
-        self._start_preview_monitor()
-        self._start_preview_thread()
         self._start_hotkey_listener()
         self._tick()
         atexit.register(self._force_cleanup)
 
+        # Adia tarefas pesadas (binarios, limpeza de %TEMP%, WASAPI/PyAudio e preview)
+        # para depois da janela aparecer na tela (cold start mais rapido).
+        self.root.after(40, self._deferred_init)
         # Checagem silenciosa de atualizacoes apos abrir a janela
         self.root.after(2000, self._check_update_in_background)
+
+    def _deferred_init(self):
+        auto_editor_dirs = (
+            AUTO_EDITOR_DIR,
+            os.path.join(AUTO_EDITOR_DIR, "dist"),
+        )
+        self.ffmpeg_bin = (
+            find_binary("ffmpeg.exe", extra_dirs=auto_editor_dirs)
+            or find_binary("ffmpeg", extra_dirs=auto_editor_dirs)
+        )
+        self.editor_path = find_binary("AutoEditor.exe", extra_dirs=auto_editor_dirs)
+        if not self.ffmpeg_bin and hasattr(self, "folder_label"):
+            self.folder_label.configure(text="FFmpeg não encontrado", fg=ACCENT)
+
+        threading.Thread(target=cleanup_stale_temp_dirs, daemon=True).start()
+        self._start_preview_thread()
+
+        def init_audio():
+            self.sampler = WinMetricsSampler()
+            self._ui_queue.put(self._start_preview_monitor)
+
+        threading.Thread(target=init_audio, daemon=True).start()
 
     def _on_unmap(self, event):
         if event.widget is self.root and hasattr(self, "help_tooltip"):
@@ -2638,9 +2652,6 @@ class GravadorApp:
         self.folder_label.bind("<Button-1>", lambda e: self._open_settings())
         self._refresh_folder_label()
         self._refresh_ready_meta()
-
-        if not self.ffmpeg_bin:
-            self.folder_label.configure(text="FFmpeg não encontrado", fg=ACCENT)
 
     def _on_preview_configure(self, event):
         w, h = max(1, event.width), max(1, event.height)
@@ -3276,7 +3287,7 @@ class GravadorApp:
                     self.ffmpeg_bin, mon_idx, preset_name, preset, out_dir,
                     mic_gain_db=mic_gain,
                     mic_enhance=mic_enhance,
-                    perf_sampler=self.sampler if use_perf else None,
+                    perf_sampler=(self.sampler or WinMetricsSampler()) if use_perf else None,
                     baseline_rows=baseline_copy,
                 )
                 summary = sess.prepare()
@@ -3520,7 +3531,7 @@ class GravadorApp:
                 self._render_screen_preview()
 
             # Amostra de linha de base (apenas em memoria, a cada 2s)
-            if self.perf_monitor_var.get():
+            if self.perf_monitor_var.get() and self.sampler:
                 now = time.perf_counter()
                 if (now - self._last_baseline_ts) >= PERF_INTERVAL_SEC:
                     self._last_baseline_ts = now
