@@ -115,6 +115,13 @@ def download_installer(update_info, on_progress=None):
     url = _validate_url(update_info.download_url)
     target_dir = os.path.join(tempfile.gettempdir(), f"{APP_EXE_NAME}_update")
     os.makedirs(target_dir, exist_ok=True)
+    # Remove instaladores antigos para nao acumular centenas de MB em %TEMP%
+    for name in os.listdir(target_dir):
+        if name.lower().endswith(".exe"):
+            try:
+                os.remove(os.path.join(target_dir, name))
+            except OSError:
+                pass
     safe_ver = re.sub(r"[^0-9A-Za-z._-]", "_", update_info.version)
     target_path = os.path.join(target_dir, f"{APP_EXE_NAME}-Setup-{safe_ver}.exe")
 
@@ -123,6 +130,7 @@ def download_installer(update_info, on_progress=None):
         with urlopen(req, timeout=UPDATE_TIMEOUT_SEC) as resp:
             total = int(resp.headers.get("Content-Length") or 0)
             downloaded = 0
+            last_pct_sent = -1
             with open(target_path, "wb") as fh:
                 while True:
                     chunk = resp.read(DOWNLOAD_CHUNK_SIZE)
@@ -131,7 +139,11 @@ def download_installer(update_info, on_progress=None):
                     fh.write(chunk)
                     downloaded += len(chunk)
                     if on_progress and total > 0:
-                        on_progress(min(100.0, (downloaded / total) * 100.0))
+                        pct = min(100.0, (downloaded / total) * 100.0)
+                        pct_int = int(pct)
+                        if pct_int != last_pct_sent:
+                            last_pct_sent = pct_int
+                            on_progress(pct)
     except Exception as exc:
         if os.path.isfile(target_path):
             try:

@@ -3,7 +3,15 @@
 ; Ou manualmente: ISCC.exe /DMyAppVersion=1.0.2 installer.iss
 
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.2"
+  #define MyAppVersion "1.0.9"
+#endif
+
+#ifndef BundleFFmpeg
+  #define BundleFFmpeg "1"
+#endif
+
+#ifndef OutputPrefix
+  #define OutputPrefix "GravadorLeve-Setup"
 #endif
 
 #define MyAppName "Gravador Leve"
@@ -25,7 +33,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 OutputDir=installer_output
-OutputBaseFilename=GravadorLeve-Setup-{#MyAppVersion}
+OutputBaseFilename={#OutputPrefix}-{#MyAppVersion}
 SetupIconFile=icone-gravador.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 Compression=lzma2/max
@@ -46,8 +54,10 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "dist\GravadorLeve\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+#if BundleFFmpeg == "1"
 #if FileExists("vendor\ffmpeg.exe")
 Source: "vendor\ffmpeg.exe"; DestDir: "{app}"; Flags: ignoreversion
+#endif
 #endif
 
 [Icons]

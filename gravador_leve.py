@@ -2525,12 +2525,16 @@ class GravadorApp:
         self.header_gear_btn.bind("<Leave>", lambda e: self.header_gear_btn.configure(fg=MUTED))
 
         self.update_pill = tk.Canvas(
-            self.app_header, width=152, height=30, bg=BG,
+            self.app_header, width=182, height=30, bg=BG,
             highlightthickness=0, cursor="hand2",
         )
-        self._draw_pill(self.update_pill, 152, 30, ACCENT)
+        self._draw_pill(self.update_pill, 182, 30, ACCENT)
+        self.update_spinner_id = self.update_pill.create_arc(
+            16, 8, 30, 22, start=0, extent=250, style="arc",
+            outline=TEXT, width=2, state="hidden",
+        )
         self.update_pill_text = self.update_pill.create_text(
-            76, 15, text="Atualizar", fill=WHITE, font=("Segoe UI", 9, "bold"),
+            91, 15, text="Atualização disponível", fill=WHITE, font=("Segoe UI", 9, "bold"),
         )
         self.update_pill.bind("<Button-1>", lambda e: self._on_banner_update_click())
         self.update_pill.bind(
@@ -3107,23 +3111,28 @@ class GravadorApp:
         if not hasattr(self, "update_pill") or self._update_busy:
             return
         self._recolor_pill(self.update_pill, ACCENT)
-        self.update_pill.itemconfig(self.update_pill_text, text=f"Atualizar v{info.version}", fill=WHITE)
+        self.update_pill.itemconfigure(self.update_spinner_id, state="hidden")
+        self.update_pill.coords(self.update_pill_text, 91, 15)
+        self.update_pill.itemconfig(self.update_pill_text, text="Atualização disponível", fill=WHITE)
         self.update_pill.configure(cursor="hand2")
         if not self.update_pill.winfo_manager():
-            self.update_pill.pack(side="right", padx=(0, 10), before=self.header_gear_btn)
+            # Em pack(side="right"), omitir before= coloca a pilula imediatamente a ESQUERDA da engrenagem
+            self.update_pill.pack(side="right", padx=(0, 12))
 
     def _tick_update_spinner(self):
         if not self._update_busy or not hasattr(self, "update_pill"):
             self._update_spinner_job = None
             return
-        glyph = SPINNER_FRAMES[self._update_spinner_idx % len(SPINNER_FRAMES)]
+        angle = (self._update_spinner_idx * -30) % 360
         self._update_spinner_idx += 1
+        self.update_pill.itemconfigure(self.update_spinner_id, start=angle, state="normal")
+        self.update_pill.coords(self.update_pill_text, 102, 15)
         if self._update_progress_pct is not None:
-            txt = f"{glyph} Atualizando... {self._update_progress_pct:.0f}%"
+            txt = f"Atualizando... {self._update_progress_pct:.0f}%"
         else:
-            txt = f"{glyph} Atualizando..."
+            txt = "Atualizando..."
         self.update_pill.itemconfig(self.update_pill_text, text=txt, fill=TEXT)
-        self._update_spinner_job = self.root.after(100, self._tick_update_spinner)
+        self._update_spinner_job = self.root.after(60, self._tick_update_spinner)
 
     def _stop_update_spinner(self):
         if self._update_spinner_job:
@@ -3132,6 +3141,9 @@ class GravadorApp:
             except Exception:
                 pass
             self._update_spinner_job = None
+        if hasattr(self, "update_pill") and hasattr(self, "update_spinner_id"):
+            self.update_pill.itemconfigure(self.update_spinner_id, state="hidden")
+            self.update_pill.coords(self.update_pill_text, 91, 15)
 
     def _on_banner_update_click(self):
         info = self._pending_update
@@ -3185,7 +3197,7 @@ class GravadorApp:
         self._update_busy = False
         self._recolor_pill(self.update_pill, ACCENT)
         self.update_pill.configure(cursor="hand2")
-        self.update_pill.itemconfig(self.update_pill_text, text=f"Atualizar v{info.version}", fill=WHITE)
+        self.update_pill.itemconfig(self.update_pill_text, text="Atualização disponível", fill=WHITE)
         messagebox.showerror("Erro ao baixar atualização", str(exc), parent=self.root)
 
     def _apply_installer_update(self, parent_win, status_lbl, installer_path, silent=False):

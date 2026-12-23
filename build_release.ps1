@@ -1,8 +1,8 @@
 # Build e empacotamento de release do Gravador Leve
-# Uso:
-#   .\build_release.ps1
-#   .\build_release.ps1 -RepoSlug "SEU_USUARIO/gravador-leve"
-#   .\build_release.ps1 -SkipBundleFFmpeg
+# Gera dois instaladores:
+#   - GravadorLeve-Setup-X.Y.Z.exe  (instalacao nova, com FFmpeg embutido)
+#   - GravadorLeve-Update-X.Y.Z.exe (update leve ~10 MB, sem reempacotar FFmpeg)
+# O manifest.json do auto-update aponta sempre para o pacote leve (Update).
 
 param(
     [string]$RepoSlug = "",
@@ -21,9 +21,10 @@ if (-not $AppVersion) {
 }
 Write-Host "==> Versao detectada: $AppVersion" -ForegroundColor Cyan
 
-# 2. Preparar vendor\ffmpeg.exe (opcional, mas habilitado por padrao)
+# 2. Preparar vendor\ffmpeg.exe para o Setup completo
 $VendorDir = Join-Path $ProjectDir "vendor"
 $VendorFFmpeg = Join-Path $VendorDir "ffmpeg.exe"
+$HasFFmpeg = $false
 if (-not $SkipBundleFFmpeg) {
     if (-not (Test-Path $VendorFFmpeg)) {
         $found = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue).Source
@@ -34,24 +35,32 @@ if (-not $SkipBundleFFmpeg) {
             New-Item -ItemType Directory -Force -Path $VendorDir | Out-Null
             Write-Host "==> Copiando FFmpeg para vendor\ffmpeg.exe ($found)" -ForegroundColor Cyan
             Copy-Item -Path $found -Destination $VendorFFmpeg -Force
+            $HasFFmpeg = $true
         } else {
-            Write-Warning "ffmpeg.exe nao encontrado no PATH. O instalador sera gerado sem FFmpeg embutido."
+            Write-Warning "ffmpeg.exe nao encontrado no PATH. O Setup completo sera gerado sem FFmpeg embutido."
         }
     } else {
         Write-Host "==> Usando vendor\ffmpeg.exe existente" -ForegroundColor Cyan
+        $HasFFmpeg = $true
     }
-} else {
-    Write-Host "==> -SkipBundleFFmpeg ativo: instalador nao incluira vendor\ffmpeg.exe" -ForegroundColor Yellow
 }
 
-# 3. Gerar build PyInstaller
+# 3. Limpar instaladores antigos em installer_output para nao lotar o disco
+$OutDir = Join-Path $ProjectDir "installer_output"
+if (Test-Path $OutDir) {
+    Get-ChildItem $OutDir -Filter "GravadorLeve-*.exe" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+} else {
+    New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+}
+
+# 4. Gerar build PyInstaller
 Write-Host "==> Executando PyInstaller..." -ForegroundColor Cyan
 pyinstaller --noconfirm --clean GravadorLeve.spec
 if ($LASTEXITCODE -ne 0) {
     throw "PyInstaller falhou com codigo $LASTEXITCODE"
 }
 
-# 4. Localizar Inno Setup Compiler
+# 5. Localizar Inno Setup Compiler
 $iscc = @(
     "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
     "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
@@ -62,25 +71,34 @@ if (-not $iscc) {
     throw "Inno Setup 6 (ISCC.exe) nao encontrado."
 }
 
-# 5. Compilar instalador
-Write-Host "==> Compilando instalador Inno Setup..." -ForegroundColor Cyan
-& $iscc "/DMyAppVersion=$AppVersion" "installer.iss"
+# 6. Compilar pacote de UPDATE leve (sem FFmpeg)
+Write-Host "==> Compilando pacote de update leve (sem FFmpeg)..." -ForegroundColor Cyan
+& $iscc "/DMyAppVersion=$AppVersion" "/DBundleFFmpeg=0" "/DOutputPrefix=GravadorLeve-Update" "installer.iss"
 if ($LASTEXITCODE -ne 0) {
-    throw "ISCC.exe falhou com codigo $LASTEXITCODE"
+    throw "ISCC.exe (Update leve) falhou com codigo $LASTEXITCODE"
 }
 
-# 6. Gerar manifest.json com SHA-256 para GitHub Releases
-$SetupName = "GravadorLeve-Setup-$AppVersion.exe"
-$SetupPath = Join-Path $ProjectDir "installer_output\$SetupName"
-if (-not (Test-Path $SetupPath)) {
-    throw "Instalador esperado nao encontrado em $SetupPath"
+# 7. Compilar pacote SETUP completo (com FFmpeg embutido, se disponivel)
+if ($HasFFmpeg) {
+    Write-Host "==> Compilando instalador completo (com FFmpeg)..." -ForegroundColor Cyan
+    & $iscc "/DMyAppVersion=$AppVersion" "/DBundleFFmpeg=1" "/DOutputPrefix=GravadorLeve-Setup" "installer.iss"
+    if ($LASTEXITCODE -ne 0) {
+        throw "ISCC.exe (Setup completo) falhou com codigo $LASTEXITCODE"
+    }
 }
 
-$hash = (Get-FileHash -Path $SetupPath -Algorithm SHA256).Hash.ToLowerInvariant()
+# 8. Gerar manifest.json (UTF-8 sem BOM) apontando para o UPDATE leve
+$UpdateName = "GravadorLeve-Update-$AppVersion.exe"
+$UpdatePath = Join-Path $OutDir $UpdateName
+if (-not (Test-Path $UpdatePath)) {
+    throw "Pacote de update esperado nao encontrado em $UpdatePath"
+}
+
+$hash = (Get-FileHash -Path $UpdatePath -Algorithm SHA256).Hash.ToLowerInvariant()
 $downloadUrl = if ($RepoSlug) {
-    "https://github.com/$RepoSlug/releases/download/v$AppVersion/$SetupName"
+    "https://github.com/$RepoSlug/releases/download/v$AppVersion/$UpdateName"
 } else {
-    "https://github.com/SEU_USUARIO/SEU_REPO/releases/download/v$AppVersion/$SetupName"
+    "https://github.com/SEU_USUARIO/SEU_REPO/releases/download/v$AppVersion/$UpdateName"
 }
 
 $manifest = [ordered]@{
@@ -90,12 +108,17 @@ $manifest = [ordered]@{
     notes = "Atualizacao v$AppVersion do Gravador Leve."
 }
 
-$ManifestPath = Join-Path $ProjectDir "installer_output\manifest.json"
+$ManifestPath = Join-Path $OutDir "manifest.json"
 $manifestJson = $manifest | ConvertTo-Json -Depth 4
 [System.IO.File]::WriteAllText($ManifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
 
-$sizeMb = [math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
+$updateMb = [math]::Round((Get-Item $UpdatePath).Length / 1MB, 2)
 Write-Host "`n==> Release gerado com sucesso!" -ForegroundColor Green
-Write-Host "    Instalador : $SetupPath ($sizeMb MB)"
+Write-Host "    Update leve: $UpdatePath ($updateMb MB)"
+$SetupPath = Join-Path $OutDir "GravadorLeve-Setup-$AppVersion.exe"
+if (Test-Path $SetupPath) {
+    $setupMb = [math]::Round((Get-Item $SetupPath).Length / 1MB, 2)
+    Write-Host "    Setup full : $SetupPath ($setupMb MB)"
+}
 Write-Host "    Manifesto  : $ManifestPath"
 Write-Host "    SHA-256    : $hash"
