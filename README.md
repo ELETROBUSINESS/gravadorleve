@@ -25,7 +25,7 @@
 
 Ideal para aulas, tutoriais, apresentações e jogos.
 
-- 🪶 **Leve:** abriu, clicou, gravou.
+- 🌿 **Leve:** abriu, clicou, gravou.
 - 🎙️ **Áudio separado:** microfone e som do PC em faixas próprias, para editar sem dor de cabeça.
 - 👀 **Sem surpresas:** confira a tela e o volume antes de gravar.
 - 🔴 **Discreto:** controle a gravação por um indicador flutuante ou pelo teclado.
@@ -53,7 +53,7 @@ Ideal para aulas, tutoriais, apresentações e jogos.
 
 ## Como instalar
 
-1. [**Baixe o instalador**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest) (`GravadorLeve-Setup-...exe`).
+1. [**Baixe o instalador**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest)
 2. Execute o arquivo.
 3. Abra o **Gravador Leve** e comece a gravar.
 
