@@ -5,52 +5,38 @@
 <h1 align="center">Gravador Leve</h1>
 
 <p align="center">
-  Gravador de tela leve para Windows com captura por hardware, faixas de áudio separadas e atualização automática.
+  Capture sua tela com leveza, áudio separado em faixas e fluxo direto para edição.
 </p>
 
 <p align="center">
   <a href="https://github.com/ELETROBUSINESS/gravadorleve/releases/latest">
     <img src="https://img.shields.io/github/v/release/ELETROBUSINESS/gravadorleve?style=flat-square&color=E0131A&label=vers%C3%A3o" alt="Última versão" />
   </a>
-  <img src="https://img.shields.io/badge/plataforma-Windows%2010%2F11%20x64-141418?style=flat-square" alt="Windows 10/11 x64" />
-  <a href="https://github.com/ELETROBUSINESS/gravadorleve/releases">
-    <img src="https://img.shields.io/github/downloads/ELETROBUSINESS/gravadorleve/total?style=flat-square&color=24242A&label=downloads" alt="Downloads" />
-  </a>
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011%20(64--bit)-141418?style=flat-square" alt="Windows 10/11 64-bit" />
 </p>
 
 <p align="center">
-  <a href="https://github.com/ELETROBUSINESS/gravadorleve/releases/latest"><strong>Baixar última versão →</strong></a>
+  <a href="https://github.com/ELETROBUSINESS/gravadorleve/releases/latest"><strong>Baixar agora →</strong></a>
 </p>
 
 ---
 
-## Download
+## Feito para gravar sem pesar no seu computador
 
-Acesse a [**página de Releases**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest) e baixe o arquivo adequado:
+O **Gravador Leve** foi projetado para quem precisa gravar aulas, tutoriais, apresentações ou jogos no Windows com praticidade, arquivos organizados e baixo impacto no desempenho.
 
-| Arquivo | Quando usar | Tamanho |
-| :--- | :--- | :--- |
-| **`GravadorLeve-Setup-X.Y.Z.exe`** | Primeira instalação (ou atualização vindo da `1.0.0`–`1.0.2`). Já inclui o FFmpeg embutido. | ~48 MB |
-| **`GravadorLeve-Update-X.Y.Z.exe`** | Atualização leve **sem FFmpeg**, baixada automaticamente pelo próprio app. | ~9,8 MB |
-
-> A instalação é feita por usuário (`%LOCALAPPDATA%\Programs\GravadorLeve`), sem exigir administrador para atualizações futuras.
-
----
-
-## Por que usar
-
-- **Mais leve que o OBS:** captura direta via DXGI (`ddagrab`) com fallback GDI e detecção automática de encoder de hardware (`NVIDIA NVENC`, `AMD AMF`, `Intel QSV` e fallback `libx264`).
-- **Áudio separado em 3 faixas:** grava microfone e som do PC via WASAPI e gera arquivo `.mkv` com faixas independentes (`Jogo + Microfone`, `Microfone` e `Som do PC`) pronto para edição.
-- **Prévia ao vivo integrada:** captura leve em Win32 GDI com reuso de buffers e pausa automática durante a gravação para zero impacto em FPS.
-- **Interface minimalista:** barra nativa escura (DWM), redimensionamento livre, suporte a Aero Snap / divisão de tela e medidores verticais de áudio.
-- **Badge flutuante:** indicador discreto durante a gravação.
-- **Auto-atualização incremental:** verifica novas versões ao abrir e a cada 5 minutos, exibindo **`Atualização disponível`** na header e baixando apenas o pacote leve (~9,8 MB).
+- **Leve e direto ao ponto:** abra, confira a prévia e comece a gravar em segundos.
+- **Áudio organizado para edição:** microfone e som do computador são gravados em faixas independentes, facilitando ajustar volumes ou remover ruídos depois.
+- **Prévia ao vivo da tela:** veja exatamente o que será gravado antes de iniciar, com medidores de áudio em tempo real ao lado da prévia.
+- **Visual limpo e janela flexível:** modo escuro integrado ao Windows, redimensionamento livre e suporte para dividir a tela.
+- **Controle sem sair do que está fazendo:** indicador flutuante discreto e atalhos rápidos de teclado.
+- **Sempre atualizado:** o próprio aplicativo avisa quando há uma nova versão e instala a atualização automaticamente, sem precisar reinstalar do zero.
 
 ---
 
-## Presets de qualidade
+## Qualidades disponíveis
 
-| Preset | Resolução | FPS |
+| Modo | Resolução | Fluidez |
 | :--- | :--- | :--- |
 | **Leve** | `1280×720` | `30 fps` |
 | **Equilibrado** | `1280×720` | `60 fps` |
@@ -58,28 +44,32 @@ Acesse a [**página de Releases**](https://github.com/ELETROBUSINESS/gravadorlev
 
 ---
 
-## Atalhos globais
+## Atalhos rápidos
 
 | Atalho | Ação |
 | :--- | :--- |
-| **`F9`** | Iniciar / Parar gravação |
-| **`Ctrl + Shift + P`** | Pausar / Retomar gravação |
+| **`F9`** | Iniciar ou parar gravação |
+| **`Ctrl + Shift + P`** | Pausar ou retomar gravação |
+
+---
+
+## Instalação
+
+1. Acesse a [**página de versões**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest).
+2. Baixe e execute o instalador completo (`GravadorLeve-Setup-...exe`).
+3. Abra o **Gravador Leve** pelo menu Iniciar ou atalho na Área de Trabalho.
+
+> **Tudo incluso:** você não precisa instalar nenhum componente extra manualmente. Nas próximas versões, o botão **Atualização disponível** aparece no topo do aplicativo para atualizar com um clique.
 
 ---
 
 ## Requisitos
 
 - Windows 10 ou Windows 11 (64-bit)
-- Nenhuma instalação externa necessária ao usar o `GravadorLeve-Setup-X.Y.Z.exe` (FFmpeg já embutido)
+- Microfone e/ou saída de áudio (opcional para gravação sem som)
 
 ---
 
-## Build e Release
-
-Para gerar uma nova versão a partir do código-fonte (requer Python 3.13+, PyInstaller e Inno Setup 6):
-
-```powershell
-.\build_release.ps1 -RepoSlug "ELETROBUSINESS/gravadorleve"
-```
-
-O script lê `APP_VERSION` de `version.py`, gera os dois instaladores em `installer_output\` (`Setup` completo e `Update` leve) e cria o `manifest.json` em UTF-8 sem BOM com hash `SHA-256` apontando para o pacote leve.
+<p align="center">
+  <sub>© ELETROBUSINESS — Todos os direitos reservados.</sub>
+</p>
