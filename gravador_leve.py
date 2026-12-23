@@ -22,6 +22,13 @@ import wave
 
 import pyaudiowpatch as pyaudio
 
+from profile_avatar import (
+    AVATAR_FILENAME_LG,
+    AVATAR_FILENAME_SM,
+    build_profile_avatars,
+    clear_profile_avatars,
+    profile_initials,
+)
 from screen_preview import ScreenPreviewCapturer, get_work_area
 from updater import (
     UpdateError,
@@ -346,7 +353,25 @@ def find_binary(name, extra_dirs=()):
     return None
 
 
-def cleanup_stale_temp_dirs(max_age_sec=7200):
+def check_free_disk_mb(path, min_mb=500):
+    """Retorna (ok, free_mb) para o disco onde path reside."""
+    try:
+        probe = path
+        while probe and not os.path.exists(probe):
+            parent = os.path.dirname(probe)
+            if parent == probe:
+                break
+            probe = parent
+        if not probe:
+            probe = os.path.expanduser("~")
+        usage = shutil.disk_usage(probe)
+        free_mb = usage.free / (1024 * 1024)
+        return (free_mb >= min_mb), free_mb
+    except Exception:
+        return True, -1.0
+
+
+def cleanup_stale_temp_dirs(max_age_sec=300):
     """Remove sobras de pastas gravador_leve_* antigas em %TEMP%."""
     tmp_root = tempfile.gettempdir()
     now = time.time()
@@ -1717,7 +1742,15 @@ class RecordingSession:
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
         if res.returncode != 0:
+            if os.path.isfile(out_path):
+                try:
+                    os.remove(out_path)
+                except OSError:
+                    pass
             err = res.stderr.decode("utf-8", errors="ignore").strip()
+            low = err.lower()
+            if "no space left" in low or "not enough space" in low or "espaco insuficiente" in low:
+                raise RuntimeError("Espaço insuficiente em disco para finalizar o vídeo.")
             raise RuntimeError(f"Falha ao unir áudio e vídeo: {err[-400:]}")
 
     def finalize(self):
@@ -1774,37 +1807,46 @@ class RecordingSession:
         want_mic = any(s["mic"] for s in segments)
         want_sys = any(s["sys"] for s in segments)
 
-        if len(segments) == 1:
-            self._mux_segment(segments[0], final_path, want_mic, want_sys)
-        else:
-            muxed = []
-            for i, seg in enumerate(segments):
-                part_out = os.path.join(self.tmp_dir, f"mux_{i:03d}.mkv")
-                self._mux_segment(seg, part_out, want_mic, want_sys)
-                muxed.append(part_out)
+        try:
+            if len(segments) == 1:
+                self._mux_segment(segments[0], final_path, want_mic, want_sys)
+            else:
+                muxed = []
+                for i, seg in enumerate(segments):
+                    part_out = os.path.join(self.tmp_dir, f"mux_{i:03d}.mkv")
+                    self._mux_segment(seg, part_out, want_mic, want_sys)
+                    muxed.append(part_out)
 
-            list_path = os.path.join(self.tmp_dir, "concat.txt")
-            with open(list_path, "w", encoding="utf-8") as f:
-                for p in muxed:
-                    name = os.path.basename(p).replace("'", "'\\''")
-                    f.write(f"file '{name}'\n")
+                list_path = os.path.join(self.tmp_dir, "concat.txt")
+                with open(list_path, "w", encoding="utf-8") as f:
+                    for p in muxed:
+                        name = os.path.basename(p).replace("'", "'\\''")
+                        f.write(f"file '{name}'\n")
 
-            res = subprocess.run(
-                [
-                    self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
-                    "-f", "concat", "-safe", "0", "-i", list_path,
-                    "-c", "copy", final_path,
-                ],
-                cwd=self.tmp_dir,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-            )
-            if res.returncode != 0:
-                err = res.stderr.decode("utf-8", errors="ignore").strip()
-                raise RuntimeError(f"Falha ao concatenar segmentos: {err[-400:]}")
-
-        self.cleanup()
+                res = subprocess.run(
+                    [
+                        self.ffmpeg_bin, "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "concat", "-safe", "0", "-i", list_path,
+                        "-c", "copy", final_path,
+                    ],
+                    cwd=self.tmp_dir,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                if res.returncode != 0:
+                    if os.path.isfile(final_path):
+                        try:
+                            os.remove(final_path)
+                        except OSError:
+                            pass
+                    err = res.stderr.decode("utf-8", errors="ignore").strip()
+                    low = err.lower()
+                    if "no space left" in low or "not enough space" in low or "espaco insuficiente" in low:
+                        raise RuntimeError("Espaço insuficiente em disco para juntar os segmentos.")
+                    raise RuntimeError(f"Falha ao concatenar segmentos: {err[-400:]}")
+        finally:
+            self.cleanup()
         return final_path, self.perf_summary
 
     def abort(self):
@@ -2228,6 +2270,10 @@ class GravadorApp:
         self.mic_enhance_var = tk.BooleanVar(value=True)
         self.show_badge_var = tk.BooleanVar(value=True)
         self.perf_monitor_var = tk.BooleanVar(value=DEFAULT_PERF_MONITOR)
+        self.profile_name_var = tk.StringVar(value="")
+        self.show_profile_var = tk.BooleanVar(value=True)
+        self._avatar_lg_photo = None
+        self._avatar_sm_photo = None
         self.update_url_var = tk.StringVar(value=DEFAULT_UPDATE_MANIFEST_URL)
         self._update_busy = False
         self._pending_update = None
@@ -2384,6 +2430,11 @@ class GravadorApp:
                 self.show_badge_var.set(cfg["show_badge"])
             if isinstance(cfg.get("perf_monitor"), bool):
                 self.perf_monitor_var.set(cfg["perf_monitor"])
+            prof_name = cfg.get("profile_name")
+            if isinstance(prof_name, str):
+                self.profile_name_var.set(prof_name.strip()[:24])
+            if isinstance(cfg.get("show_profile"), bool):
+                self.show_profile_var.set(cfg["show_profile"])
             update_url = cfg.get("update_url")
             if isinstance(update_url, str):
                 self.update_url_var.set(update_url.strip())
@@ -2403,6 +2454,8 @@ class GravadorApp:
                 "mic_enhance": bool(self.mic_enhance_var.get()),
                 "show_badge": bool(self.show_badge_var.get()),
                 "perf_monitor": bool(self.perf_monitor_var.get()),
+                "profile_name": self.profile_name_var.get().strip()[:24],
+                "show_profile": bool(self.show_profile_var.get()),
                 "update_url": self.update_url_var.get().strip(),
             }
             with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -2537,6 +2590,34 @@ class GravadorApp:
         self.header_gear_btn.bind("<Button-1>", lambda e: self._open_settings())
         self.header_gear_btn.bind("<Enter>", lambda e: self.header_gear_btn.configure(fg=WHITE))
         self.header_gear_btn.bind("<Leave>", lambda e: self.header_gear_btn.configure(fg=MUTED))
+
+        # Chip fixo de perfil (quem esta gravando) com tamanho travado para nunca pular layout
+        self.header_profile_chip = tk.Frame(
+            self.app_header, bg=SURFACE, width=156, height=30,
+            highlightbackground=BORDER, highlightthickness=1, cursor="hand2",
+        )
+        self.header_profile_chip.pack_propagate(False)
+        self.header_avatar_canvas = tk.Canvas(
+            self.header_profile_chip, width=24, height=24, bg=SURFACE, highlightthickness=0,
+        )
+        self.header_avatar_canvas.pack(side="left", padx=(4, 6), pady=2)
+        self.header_avatar_circle_id = self.header_avatar_canvas.create_oval(
+            1, 1, 23, 23, fill=SURFACE_HOVER, outline="",
+        )
+        self.header_avatar_txt_id = self.header_avatar_canvas.create_text(
+            12, 12, text="?", fill=MUTED, font=("Segoe UI", 8, "bold"),
+        )
+        self.header_avatar_img_id = self.header_avatar_canvas.create_image(
+            12, 12, anchor="center", state="hidden",
+        )
+        self.header_profile_lbl = tk.Label(
+            self.header_profile_chip, text="", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 8, "bold"), anchor="w",
+        )
+        self.header_profile_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+        for w in (self.header_profile_chip, self.header_avatar_canvas, self.header_profile_lbl):
+            w.bind("<Button-1>", lambda e: self._open_settings())
+        self._refresh_profile_ui()
 
         self.update_pill = tk.Canvas(
             self.app_header, width=182, height=30, bg=BG,
@@ -2876,6 +2957,50 @@ class GravadorApp:
             except Exception:
                 pass
 
+    def _load_avatar_photo(self, filename):
+        path = os.path.join(APP_DATA_DIR, filename)
+        if not os.path.isfile(path):
+            return None
+        try:
+            return tk.PhotoImage(file=path)
+        except Exception:
+            return None
+
+    def _refresh_profile_ui(self, editor_canvas=None):
+        name = self.profile_name_var.get().strip()[:24]
+        initials = profile_initials(name)
+        display_name = name if len(name) <= 15 else (name[:14] + "…")
+        show = bool(self.show_profile_var.get()) and bool(name or os.path.isfile(os.path.join(APP_DATA_DIR, AVATAR_FILENAME_SM)))
+
+        sm_photo = self._load_avatar_photo(AVATAR_FILENAME_SM)
+        self._avatar_sm_photo = sm_photo
+
+        if hasattr(self, "header_profile_chip"):
+            if show:
+                self.header_profile_lbl.configure(text=display_name or "Sem nome")
+                if sm_photo:
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_img_id, image=sm_photo, state="normal")
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_txt_id, state="hidden")
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_circle_id, state="hidden")
+                else:
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_img_id, state="hidden")
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_circle_id, state="normal")
+                    self.header_avatar_canvas.itemconfigure(self.header_avatar_txt_id, text=initials, state="normal")
+                if not self.header_profile_chip.winfo_manager():
+                    self.header_profile_chip.pack(side="right", padx=(0, 12))
+            else:
+                self.header_profile_chip.pack_forget()
+
+        if editor_canvas and editor_canvas.winfo_exists():
+            lg_photo = self._load_avatar_photo(AVATAR_FILENAME_LG)
+            self._avatar_lg_photo = lg_photo
+            editor_canvas.delete("all")
+            if lg_photo:
+                editor_canvas.create_image(32, 32, image=lg_photo, anchor="center")
+            else:
+                editor_canvas.create_oval(1, 1, 63, 63, fill=SURFACE_HOVER, outline=BORDER, width=1)
+                editor_canvas.create_text(32, 32, text=initials if name else "+", fill=MUTED, font=("Segoe UI", 16, "bold"))
+
     def _open_settings(self):
         if hasattr(self, "help_tooltip"):
             self.help_tooltip.hide()
@@ -2885,7 +3010,7 @@ class GravadorApp:
         win = tk.Toplevel(self.root)
         win.title("Ajustes")
         win.configure(bg=BG)
-        win.geometry("350x470")
+        win.geometry("360x605")
         win.resizable(False, False)
         win.transient(self.root)
         win.grab_set()
@@ -2893,8 +3018,86 @@ class GravadorApp:
         apply_dark_titlebar(win)
         self.settings_win = win
 
-        body = tk.Frame(win, bg=BG, padx=20, pady=18)
+        body = tk.Frame(win, bg=BG, padx=20, pady=16)
         body.pack(fill="both", expand=True)
+
+        # Bloco fixo de Perfil (foto circular 64x64 + nome)
+        profile_box = tk.Frame(
+            body, bg=SURFACE, height=118, padx=12, pady=10,
+            highlightbackground=BORDER, highlightthickness=1,
+        )
+        profile_box.pack(fill="x", pady=(0, 14))
+        profile_box.pack_propagate(False)
+
+        prof_top = tk.Frame(profile_box, bg=SURFACE, height=66)
+        prof_top.pack(fill="x")
+        prof_top.pack_propagate(False)
+
+        editor_avatar = tk.Canvas(prof_top, width=64, height=64, bg=SURFACE, highlightthickness=0)
+        editor_avatar.pack(side="left", padx=(0, 12))
+
+        prof_fields = tk.Frame(prof_top, bg=SURFACE)
+        prof_fields.pack(side="left", fill="both", expand=True)
+        tk.Label(
+            prof_fields, text="Quem está gravando", bg=SURFACE, fg=MUTED,
+            font=("Segoe UI", 8), anchor="w",
+        ).pack(fill="x")
+        name_entry = tk.Entry(
+            prof_fields, textvariable=self.profile_name_var, bg=BG, fg=TEXT,
+            relief="flat", insertbackground=WHITE, font=("Segoe UI", 9),
+        )
+        name_entry.pack(fill="x", ipady=3, pady=(2, 6))
+        name_entry.bind("<KeyRelease>", lambda e: self._refresh_profile_ui(editor_avatar))
+
+        prof_btns = tk.Frame(prof_fields, bg=SURFACE)
+        prof_btns.pack(fill="x")
+
+        def pick_photo():
+            if not self.ffmpeg_bin:
+                messagebox.showerror("FFmpeg não encontrado", "Não foi possível processar a foto.", parent=win)
+                return
+            chosen = filedialog.askopenfilename(
+                parent=win,
+                title="Escolher foto do perfil",
+                filetypes=[("Imagens", "*.png *.jpg *.jpeg *.webp *.bmp")],
+            )
+            if not chosen:
+                return
+            try:
+                build_profile_avatars(self.ffmpeg_bin, chosen, APP_DATA_DIR)
+                self._refresh_profile_ui(editor_avatar)
+                self._save_config()
+            except Exception as exc:
+                messagebox.showerror("Erro na foto", str(exc), parent=win)
+
+        def remove_photo():
+            clear_profile_avatars(APP_DATA_DIR)
+            self._refresh_profile_ui(editor_avatar)
+            self._save_config()
+
+        tk.Button(
+            prof_btns, text="Escolher foto", command=pick_photo,
+            bg=SURFACE_HOVER, fg=TEXT, relief="flat", padx=8, pady=2,
+            font=("Segoe UI", 8, "bold"), cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            prof_btns, text="Remover", command=remove_photo,
+            bg=SURFACE, fg=MUTED, relief="flat", padx=8, pady=2,
+            font=("Segoe UI", 8), cursor="hand2",
+        ).pack(side="left", padx=(6, 0))
+
+        prof_toggle_row = tk.Frame(profile_box, bg=SURFACE)
+        prof_toggle_row.pack(fill="x", pady=(8, 0))
+        tk.Label(
+            prof_toggle_row, text="Exibir perfil na header", bg=SURFACE, fg=MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side="left")
+        ToggleSwitch(
+            prof_toggle_row, self.show_profile_var,
+            command=lambda: (self._refresh_profile_ui(editor_avatar), self._save_config()),
+        ).pack(side="right")
+
+        self._refresh_profile_ui(editor_avatar)
 
         tk.Label(body, text="Qualidade de vídeo", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
         seg_box = tk.Frame(body, bg=SURFACE, padx=3, pady=3)
@@ -2992,6 +3195,7 @@ class GravadorApp:
         def close_and_save():
             self._refresh_folder_label()
             self._refresh_ready_meta()
+            self._refresh_profile_ui()
             self._save_config()
             win.destroy()
 
@@ -3255,6 +3459,18 @@ class GravadorApp:
 
     def _on_start_click(self):
         if self.busy or not self.ffmpeg_bin:
+            return
+        out_dir_check = self.output_dir.get().strip() or os.path.expanduser("~")
+        ok_out, free_out_mb = check_free_disk_mb(out_dir_check, min_mb=500)
+        ok_tmp, free_tmp_mb = check_free_disk_mb(tempfile.gettempdir(), min_mb=500)
+        if not ok_out or not ok_tmp:
+            worst = min(v for v in (free_out_mb, free_tmp_mb) if v >= 0)
+            messagebox.showwarning(
+                "Espaço insuficiente em disco",
+                f"Há apenas {worst:.0f} MB livres.\n\n"
+                "Libere pelo menos 500 MB antes de gravar para evitar vídeos corrompidos ou sem áudio.",
+                parent=self.root,
+            )
             return
         if hasattr(self, "help_tooltip"):
             self.help_tooltip.hide()
