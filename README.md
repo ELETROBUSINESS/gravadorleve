@@ -5,7 +5,7 @@
 <h1 align="center">Gravador Leve</h1>
 
 <p align="center">
-  Capture sua tela com leveza, áudio separado em faixas e fluxo direto para edição.
+  <strong>Grave sua tela sem travar o PC.</strong>
 </p>
 
 <p align="center">
@@ -21,16 +21,14 @@
 
 ---
 
-## Feito para gravar sem pesar no seu computador
+## Por que usar
 
-O **Gravador Leve** foi projetado para quem precisa gravar aulas, tutoriais, apresentações ou jogos no Windows com praticidade, arquivos organizados e baixo impacto no desempenho.
+Ideal para aulas, tutoriais, apresentações e jogos.
 
-- **Leve e direto ao ponto:** abra, confira a prévia e comece a gravar em segundos.
-- **Áudio organizado para edição:** microfone e som do computador são gravados em faixas independentes, facilitando ajustar volumes ou remover ruídos depois.
-- **Prévia ao vivo da tela:** veja exatamente o que será gravado antes de iniciar, com medidores de áudio em tempo real ao lado da prévia.
-- **Visual limpo e janela flexível:** modo escuro integrado ao Windows, redimensionamento livre e suporte para dividir a tela.
-- **Controle sem sair do que está fazendo:** indicador flutuante discreto e atalhos rápidos de teclado.
-- **Sempre atualizado:** o próprio aplicativo avisa quando há uma nova versão e instala a atualização automaticamente, sem precisar reinstalar do zero.
+- 🪶 **Leve:** abriu, clicou, gravou.
+- 🎙️ **Áudio separado:** microfone e som do PC em faixas próprias, para editar sem dor de cabeça.
+- 👀 **Sem surpresas:** confira a tela e o volume antes de gravar.
+- 🔴 **Discreto:** controle a gravação por um indicador flutuante ou pelo teclado.
 
 ---
 
@@ -53,20 +51,13 @@ O **Gravador Leve** foi projetado para quem precisa gravar aulas, tutoriais, apr
 
 ---
 
-## Instalação
+## Como instalar
 
-1. Acesse a [**página de versões**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest).
-2. Baixe e execute o instalador completo (`GravadorLeve-Setup-...exe`).
-3. Abra o **Gravador Leve** pelo menu Iniciar ou atalho na Área de Trabalho.
+1. [**Baixe o instalador**](https://github.com/ELETROBUSINESS/gravadorleve/releases/latest) (`GravadorLeve-Setup-...exe`).
+2. Execute o arquivo.
+3. Abra o **Gravador Leve** e comece a gravar.
 
-> **Tudo incluso:** você não precisa instalar nenhum componente extra manualmente. Nas próximas versões, o botão **Atualização disponível** aparece no topo do aplicativo para atualizar com um clique.
-
----
-
-## Requisitos
-
-- Windows 10 ou Windows 11 (64-bit)
-- Microfone e/ou saída de áudio (opcional para gravação sem som)
+> Funciona no Windows 10 e 11 (64-bit). Não precisa instalar mais nada.
 
 ---
 
