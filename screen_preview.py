@@ -82,6 +82,43 @@ def get_monitor_rects():
     return rects
 
 
+WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+
+def list_open_windows(exclude_titles=("Gravador Leve", "Ajustes", "Program Manager")):
+    """Lista titulos de janelas visiveis no Windows (navegadores, apps, etc.)."""
+    titles = []
+    seen = set()
+    excl = {t.lower() for t in exclude_titles}
+
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip()
+        if not title or title.lower() in excl:
+            return True
+        rect = RECT()
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            return True
+        w = rect.right - rect.left
+        h = rect.bottom - rect.top
+        if w < 120 or h < 80:
+            return True
+        if title not in seen:
+            seen.add(title)
+            titles.append(title)
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    user32.EnumWindows(cb, 0)
+    return titles
+
+
 class ScreenPreviewCapturer:
     """Mantem DC, bitmap e buffer reutilizaveis para reduzir latencia da previa."""
 

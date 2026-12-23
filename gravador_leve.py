@@ -33,7 +33,7 @@ from profile_avatar import (
     clear_profile_overlay,
     profile_initials,
 )
-from screen_preview import ScreenPreviewCapturer, get_work_area
+from screen_preview import ScreenPreviewCapturer, get_work_area, list_open_windows
 from updater import (
     UpdateError,
     download_installer,
@@ -1201,9 +1201,11 @@ class RecordingSession:
         baseline_rows=None,
         profile_overlay_path=None,
         profile_pos="Inferior esquerdo",
+        window_title=None,
     ):
         self.ffmpeg_bin = ffmpeg_bin
         self.monitor_idx = monitor_idx
+        self.window_title = (window_title or "").strip() or None
         self.preset_name = preset_name
         self.w, self.h, self.fps = preset_tuple
         self.output_dir = output_dir
@@ -1261,16 +1263,20 @@ class RecordingSession:
         self.use_amf = self.video_codec == "h264_amf"
         self.pix_fmt = enc_info["pix_fmt"]
 
-        dda_ok, native_res = probe_ddagrab(self.ffmpeg_bin, self.monitor_idx, self.fps, self.pix_fmt)
-        if not dda_ok and self.video_codec != "libx264" and self.pix_fmt == "nv12":
-            # Fallback caso este build nao converta ddagrab para nv12
-            dda_ok, native_res = probe_ddagrab(self.ffmpeg_bin, self.monitor_idx, self.fps, "yuv420p")
-            if dda_ok:
-                self.pix_fmt = "yuv420p"
-        self.use_ddagrab = dda_ok
-        self.native_res = native_res
-
-        capture_label = "DXGI" if self.use_ddagrab else "GDI"
+        if self.window_title:
+            self.use_ddagrab = False
+            self.native_res = None
+            capture_label = "Janela"
+        else:
+            dda_ok, native_res = probe_ddagrab(self.ffmpeg_bin, self.monitor_idx, self.fps, self.pix_fmt)
+            if not dda_ok and self.video_codec != "libx264" and self.pix_fmt == "nv12":
+                # Fallback caso este build nao converta ddagrab para nv12
+                dda_ok, native_res = probe_ddagrab(self.ffmpeg_bin, self.monitor_idx, self.fps, "yuv420p")
+                if dda_ok:
+                    self.pix_fmt = "yuv420p"
+            self.use_ddagrab = dda_ok
+            self.native_res = native_res
+            capture_label = "DXGI" if self.use_ddagrab else "GDI"
         return f"{self.encoder_label} • {capture_label}"
 
     def _start_perf_monitor(self):
@@ -1416,12 +1422,13 @@ class RecordingSession:
             ]
             pre_vf = f"hwdownload,format=bgra,{scale_pad}"
         else:
+            grab_target = f"title={self.window_title}" if self.window_title else "desktop"
             video_in = [
                 *queue_args,
                 "-f", "gdigrab",
                 "-framerate", str(self.fps),
                 "-draw_mouse", "1",
-                "-i", "desktop",
+                "-i", grab_target,
             ]
             pre_vf = scale_pad
 
@@ -2124,6 +2131,158 @@ class MinimalBar(tk.Canvas):
         color = ACCENT if self.current_db >= -3.0 else WHITE
         self.coords(self._fill_id, 0, 0, fill_w, h)
         self.itemconfig(self._fill_id, fill=color)
+
+
+class DarkDropdown(tk.Frame):
+    """Dropdown customizado 100% dark (sem azul/branco nativo do Windows)."""
+
+    def __init__(self, master, variable, values, on_change=None, values_provider=None, bg=None):
+        surface = bg or SURFACE
+        super().__init__(
+            master, bg=surface, highlightbackground=BORDER, highlightthickness=1, cursor="hand2",
+        )
+        self.variable = variable
+        self.values = list(values or [])
+        self.on_change = on_change
+        self.values_provider = values_provider
+        self._popup = None
+
+        self.label = tk.Label(
+            self, text=self._display_text(variable.get()), bg=surface, fg=TEXT,
+            font=("Segoe UI", 9), anchor="w", padx=8, pady=5, cursor="hand2",
+        )
+        self.label.pack(side="left", fill="x", expand=True)
+
+        self.arrow = tk.Label(
+            self, text="▾", bg=surface, fg=MUTED,
+            font=("Segoe UI", 9), padx=8, cursor="hand2",
+        )
+        self.arrow.pack(side="right")
+
+        for w in (self, self.label, self.arrow):
+            w.bind("<Button-1>", self._toggle)
+            w.bind("<Enter>", lambda e: self.configure(highlightbackground="#3A3A44"))
+            w.bind("<Leave>", lambda e: self.configure(highlightbackground=BORDER))
+
+        variable.trace_add("write", lambda *_: self._sync_label())
+
+    def _display_text(self, val):
+        s = str(val or "")
+        return s if len(s) <= 34 else (s[:33] + "…")
+
+    def _sync_label(self):
+        try:
+            if self.label.winfo_exists():
+                self.label.configure(text=self._display_text(self.variable.get()))
+        except tk.TclError:
+            pass
+
+    def _close_popup(self):
+        if self._popup:
+            try:
+                self._popup.destroy()
+            except Exception:
+                pass
+            self._popup = None
+
+    def _select(self, val):
+        self.variable.set(val)
+        self._close_popup()
+        if self.on_change:
+            self.on_change(val)
+
+    def _toggle(self, _event=None):
+        if self._popup and self._popup.winfo_exists():
+            self._close_popup()
+            return
+        if self.values_provider:
+            self.values = list(self.values_provider())
+        if not self.values:
+            return
+
+        self.update_idletasks()
+        x = self.winfo_rootx()
+        y = self.winfo_rooty() + self.winfo_height() + 2
+        w = max(self.winfo_width(), 160)
+
+        popup = tk.Toplevel(self)
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        popup.configure(bg=BORDER)
+        self._popup = popup
+
+        inner = tk.Frame(popup, bg=SURFACE)
+        inner.pack(padx=1, pady=1, fill="both", expand=True)
+
+        current = self.variable.get()
+        for val in self.values[:14]:
+            is_sel = (val == current)
+            item_bg = SURFACE_HOVER if is_sel else SURFACE
+            lbl = tk.Label(
+                inner, text=self._display_text(val), bg=item_bg,
+                fg=WHITE if is_sel else TEXT,
+                font=("Segoe UI", 9, "bold" if is_sel else "normal"),
+                anchor="w", padx=10, pady=6, cursor="hand2",
+            )
+            lbl.pack(fill="x")
+            lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg="#26262F"))
+            lbl.bind("<Leave>", lambda e, l=lbl, b=item_bg: l.configure(bg=b))
+            lbl.bind("<Button-1>", lambda e, v=val: self._select(v))
+
+        popup.update_idletasks()
+        ph = popup.winfo_reqheight()
+        sh = popup.winfo_screenheight()
+        if y + ph > sh - 12:
+            y = max(8, self.winfo_rooty() - ph - 2)
+        popup.geometry(f"{w}x{ph}+{x}+{y}")
+        popup.focus_set()
+        popup.bind("<FocusOut>", lambda e: self.after(120, self._close_popup))
+        popup.bind("<Escape>", lambda e: self._close_popup())
+
+
+class DarkSlider(tk.Canvas):
+    """Slider minimalista 100% dark (substitui ttk.Scale branco/azul)."""
+
+    def __init__(self, master, variable, from_=0.0, to=24.0, on_change=None, height=22):
+        super().__init__(master, height=height, bg=BG, highlightthickness=0, cursor="hand2")
+        self.variable = variable
+        self.from_ = float(from_)
+        self.to = float(to)
+        self.on_change = on_change
+        self._w = 240
+        self._h = height
+        self._pad = 8
+        cy = height // 2
+        self._track_id = self.create_line(self._pad, cy, self._w - self._pad, cy, fill=BAR_TRACK, width=4, capstyle="round")
+        self._fill_id = self.create_line(self._pad, cy, self._pad, cy, fill=WHITE, width=4, capstyle="round")
+        self._knob_id = self.create_oval(self._pad - 6, cy - 6, self._pad + 6, cy + 6, fill=WHITE, outline="")
+        self.bind("<Configure>", self._on_configure)
+        self.bind("<Button-1>", self._set_from_event)
+        self.bind("<B1-Motion>", self._set_from_event)
+
+    def _on_configure(self, event):
+        if event.width > 20:
+            self._w = event.width
+            self._redraw()
+
+    def _set_from_event(self, event):
+        usable = max(1, self._w - 2 * self._pad)
+        ratio = max(0.0, min(1.0, (event.x - self._pad) / usable))
+        val = round(self.from_ + ratio * (self.to - self.from_))
+        self.variable.set(val)
+        self._redraw()
+        if self.on_change:
+            self.on_change(val)
+
+    def _redraw(self):
+        cy = self._h // 2
+        usable = max(1, self._w - 2 * self._pad)
+        val = max(self.from_, min(self.to, float(self.variable.get())))
+        ratio = (val - self.from_) / max(0.001, (self.to - self.from_))
+        kx = self._pad + int(ratio * usable)
+        self.coords(self._track_id, self._pad, cy, self._w - self._pad, cy)
+        self.coords(self._fill_id, self._pad, cy, kx, cy)
+        self.coords(self._knob_id, kx - 6, cy - 6, kx + 6, cy + 6)
 
 
 class ToggleSwitch(tk.Canvas):
@@ -3203,20 +3362,25 @@ class GravadorApp:
             command=lambda: (self._layout_preview_profile(), self._save_config()),
         ).pack(side="right")
 
+        def _capture_options():
+            wins = [f"Janela: {t}" for t in list_open_windows()]
+            return [*self.mon_opts, *wins]
+
         prof_pos_row = tk.Frame(profile_box, bg=SURFACE)
         prof_pos_row.pack(fill="x")
-        pos_cb = ttk.Combobox(
-            prof_pos_row, textvariable=self.profile_pos_var,
-            values=list(OVERLAY_POSITIONS), state="readonly", width=18,
+        DarkDropdown(
+            prof_pos_row, self.profile_pos_var, list(OVERLAY_POSITIONS),
+            on_change=lambda _v: (self._layout_preview_profile(), self._save_config()),
+            bg=BG,
+        ).pack(side="left", fill="x", expand=True)
+        size_dd = DarkDropdown(
+            prof_pos_row, self.profile_size_var, list(OVERLAY_SIZES.keys()),
+            on_change=lambda _v: (self._rebuild_profile_overlay(), self._save_config()),
+            bg=BG,
         )
-        pos_cb.pack(side="left", fill="x", expand=True)
-        pos_cb.bind("<<ComboboxSelected>>", lambda e: (self._layout_preview_profile(), self._save_config()))
-        size_cb = ttk.Combobox(
-            prof_pos_row, textvariable=self.profile_size_var,
-            values=list(OVERLAY_SIZES.keys()), state="readonly", width=9,
-        )
-        size_cb.pack(side="left", padx=(6, 0))
-        size_cb.bind("<<ComboboxSelected>>", lambda e: (self._rebuild_profile_overlay(), self._save_config()))
+        size_dd.configure(width=96)
+        size_dd.pack_propagate(False)
+        size_dd.pack(side="left", padx=(6, 0), fill="y")
 
         self._refresh_profile_ui(editor_avatar)
 
@@ -3243,10 +3407,13 @@ class GravadorApp:
             command=lambda: (self._refresh_ready_meta(), self._save_config()),
         ).pack(side="right")
 
-        tk.Label(body, text="Tela", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
-        ttk.Combobox(
-            body, textvariable=self.monitor_var, values=self.mon_opts, state="readonly"
-        ).pack(fill="x", pady=(3, 12))
+        tk.Label(body, text="Tela / Janela", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        DarkDropdown(
+            body, self.monitor_var, _capture_options(),
+            on_change=lambda _v: self._save_config(),
+            values_provider=_capture_options,
+            bg=SURFACE,
+        ).pack(fill="x", pady=(4, 12))
 
         tk.Label(body, text="Salvar em", bg=BG, fg=MUTED, font=("Segoe UI", 9)).pack(anchor="w")
         dir_row = tk.Frame(body, bg=BG)
@@ -3277,28 +3444,34 @@ class GravadorApp:
         )
         gain_lbl.pack(side="right")
 
-        def on_gain(_val):
-            gain_lbl.configure(text=f"+{self.mic_gain_var.get():.0f} dB")
+        def on_gain(val):
+            gain_lbl.configure(text=f"+{float(val):.0f} dB")
 
-        ttk.Scale(
-            body, from_=0.0, to=24.0, orient="horizontal",
-            variable=self.mic_gain_var, command=on_gain,
+        DarkSlider(
+            body, self.mic_gain_var, from_=0.0, to=24.0, on_change=on_gain,
         ).pack(fill="x", pady=(4, 12))
 
-        tk.Checkbutton(
-            body, text="Mostrar contador de tempo flutuante",
-            variable=self.show_badge_var,
-            bg=BG, fg=TEXT, activebackground=BG, activeforeground=WHITE,
-            selectcolor=SURFACE, font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=(0, 4))
+        badge_row = tk.Frame(body, bg=BG)
+        badge_row.pack(fill="x", pady=(0, 6))
+        tk.Label(
+            badge_row, text="Contador de tempo flutuante", bg=BG, fg=TEXT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        ToggleSwitch(
+            badge_row, self.show_badge_var, command=self._save_config,
+        ).pack(side="right")
 
         badge_pos_row = tk.Frame(body, bg=BG)
-        badge_pos_row.pack(fill="x", pady=(0, 8))
+        badge_pos_row.pack(fill="x", pady=(0, 10))
         tk.Label(badge_pos_row, text="Posição do contador", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(side="left")
-        ttk.Combobox(
-            badge_pos_row, textvariable=self.badge_pos_var,
-            values=list(OVERLAY_POSITIONS), state="readonly", width=18,
-        ).pack(side="right")
+        bpos_dd = DarkDropdown(
+            badge_pos_row, self.badge_pos_var, list(OVERLAY_POSITIONS),
+            on_change=lambda _v: self._save_config(),
+            bg=SURFACE,
+        )
+        bpos_dd.configure(width=164)
+        bpos_dd.pack_propagate(False)
+        bpos_dd.pack(side="right")
 
         perf_row = tk.Frame(body, bg=BG)
         perf_row.pack(fill="x", pady=(6, 14))
@@ -3633,6 +3806,9 @@ class GravadorApp:
             overlay_path = self._profile_overlay_path
         profile_pos = self.profile_pos_var.get()
 
+        selected_target = self.monitor_var.get().strip()
+        win_title = selected_target[len("Janela: "):].strip() if selected_target.startswith("Janela: ") else None
+
         def worker():
             sess = None
             try:
@@ -3644,6 +3820,7 @@ class GravadorApp:
                     baseline_rows=baseline_copy,
                     profile_overlay_path=overlay_path,
                     profile_pos=profile_pos,
+                    window_title=win_title,
                 )
                 summary = sess.prepare()
                 sess.start_segment()
