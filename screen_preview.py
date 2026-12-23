@@ -83,16 +83,44 @@ def get_monitor_rects():
 
 
 WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+DWMWA_CLOAKED = 14
+GWL_EXSTYLE = -20
+WS_EX_TOOLWINDOW = 0x00000080
+GW_OWNER = 4
 
 
-def list_open_windows(exclude_titles=("Gravador Leve", "Ajustes", "Program Manager")):
-    """Lista titulos de janelas visiveis no Windows (navegadores, apps, etc.)."""
+def list_open_windows(
+    exclude_titles=(
+        "Gravador Leve",
+        "Ajustes",
+        "Program Manager",
+        "Microsoft Text Input Application",
+        "Windows Input Experience",
+    )
+):
+    """Lista apenas janelas realmente visiveis (ignora apps UWP cloaked/suspensos e toolwindows)."""
     titles = []
     seen = set()
     excl = {t.lower() for t in exclude_titles}
+    dwmapi = getattr(ctypes.windll, "dwmapi", None)
 
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        if dwmapi is not None:
+            cloaked = ctypes.c_int(0)
+            rc = dwmapi.DwmGetWindowAttribute(
+                wintypes.HWND(hwnd),
+                ctypes.c_uint(DWMWA_CLOAKED),
+                ctypes.byref(cloaked),
+                ctypes.sizeof(cloaked),
+            )
+            if rc == 0 and cloaked.value != 0:
+                return True
+        ex_style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        if ex_style & WS_EX_TOOLWINDOW:
+            return True
+        if user32.GetWindow(hwnd, GW_OWNER):
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
