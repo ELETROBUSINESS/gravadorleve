@@ -9,6 +9,7 @@ gdi32 = ctypes.windll.gdi32
 
 SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
+BLACKNESS = 0x00000042
 COLORONCOLOR = 3
 DIB_RGB_COLORS = 0
 BI_RGB = 0
@@ -147,6 +148,37 @@ def list_open_windows(
     return titles
 
 
+def find_window_rect(target_title):
+    """Retorna (left, top, width, height) da janela visivel com o titulo informado, ou None."""
+    needle = (target_title or "").strip().lower()
+    if not needle:
+        return None
+    found = []
+
+    def _cb(hwnd, _lparam):
+        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+            return True
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        title = buf.value.strip().lower()
+        if title == needle or needle in title:
+            rect = RECT()
+            if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+                w = int(rect.right - rect.left)
+                h = int(rect.bottom - rect.top)
+                if w >= 64 and h >= 64:
+                    found.append((int(rect.left), int(rect.top), w, h))
+                    return False
+        return True
+
+    cb = WNDENUMPROC(_cb)
+    user32.EnumWindows(cb, 0)
+    return found[0] if found else None
+
+
 class ScreenPreviewCapturer:
     """Mantem DC, bitmap e buffer reutilizaveis para reduzir latencia da previa."""
 
@@ -192,22 +224,44 @@ class ScreenPreviewCapturer:
         self._th = th
         return True
 
-    def capture_ppm(self, monitor_idx=0, max_width=960, max_height=540):
-        rects = get_monitor_rects()
-        idx = monitor_idx if 0 <= monitor_idx < len(rects) else 0
-        sx, sy, sw, sh = rects[idx]
+    def capture_ppm(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
+        # Destino fixo na proporcao 16:9 (sem variacao de tamanho)
+        target_ratio = 16.0 / 9.0
+        if max_width / max(1, max_height) > target_ratio:
+            th = max(16, int(max_height))
+            tw = max(16, int(th * target_ratio))
+        else:
+            tw = max(16, int(max_width))
+            th = max(16, int(tw / target_ratio))
+
+        if window_title:
+            win_rect = find_window_rect(window_title)
+            if not win_rect:
+                return None
+            sx, sy, sw, sh = win_rect
+        else:
+            rects = get_monitor_rects()
+            idx = monitor_idx if 0 <= monitor_idx < len(rects) else 0
+            sx, sy, sw, sh = rects[idx]
+
         if sw <= 0 or sh <= 0:
             return None
-
-        scale = min(max_width / sw, max_height / sh, 1.0)
-        tw = max(16, int(sw * scale))
-        th = max(16, int(sh * scale))
 
         if not self._ensure_buffers(tw, th):
             return None
 
+        # Preenche fundo de preto (barras pretas quando janela for menor/diferente de 16:9)
+        gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
+
+        # Ajusta preservando proporcao e centraliza dentro do frame 16:9
+        scale = min(tw / sw, th / sh)
+        dw = max(1, int(sw * scale))
+        dh = max(1, int(sh * scale))
+        dx = (tw - dw) // 2
+        dy = (th - dh) // 2
+
         ok = gdi32.StretchBlt(
-            self._mem_dc, 0, 0, tw, th,
+            self._mem_dc, dx, dy, dw, dh,
             self._src_dc, sx, sy, sw, sh,
             SRCCOPY | CAPTUREBLT,
         )

@@ -2727,8 +2727,15 @@ class GravadorApp:
                     time.sleep(0.10)
                     continue
                 t0 = time.perf_counter()
+                selected_target = self.monitor_var.get().strip()
+                win_title = (
+                    selected_target[len("Janela: "):].strip()
+                    if selected_target.startswith("Janela: ")
+                    else None
+                )
                 res = self._preview_capturer.capture_ppm(
-                    self._selected_monitor_idx(), min(cw, 960), min(ch, 540)
+                    self._selected_monitor_idx(), min(cw, 960), min(ch, 540),
+                    window_title=win_title,
                 )
                 if res:
                     with self._preview_lock:
@@ -2857,13 +2864,15 @@ class GravadorApp:
         # Stage horizontal: previa ao vivo (esquerda) + medidores verticais (direita)
         self.preview_stage = tk.Frame(frame, bg=BG)
 
-        self.preview_frame = tk.Frame(self.preview_stage, bg=BORDER, padx=1, pady=1)
+        self.preview_frame = tk.Frame(self.preview_stage, bg=BG)
         self.preview_frame.pack(side="left", fill="both", expand=True)
 
         self.preview_canvas = tk.Canvas(
-            self.preview_frame, bg=SURFACE, highlightthickness=0,
+            self.preview_frame, bg="#000000",
+            highlightbackground=BORDER, highlightthickness=1,
         )
-        self.preview_canvas.pack(fill="both", expand=True)
+        self.preview_canvas.place(relx=0.5, rely=0.5, anchor="center", width=640, height=360)
+        self.preview_frame.bind("<Configure>", self._on_preview_stage_configure)
         self.preview_placeholder_id = self.preview_canvas.create_text(
             200, 120, text="Prévia ao vivo", fill=MUTED, font=("Segoe UI", 11),
         )
@@ -2941,6 +2950,20 @@ class GravadorApp:
         self.folder_label.bind("<Button-1>", lambda e: self._open_settings())
         self._refresh_folder_label()
         self._refresh_ready_meta()
+
+    def _on_preview_stage_configure(self, event):
+        avail_w = max(160, int(event.width))
+        avail_h = max(90, int(event.height))
+        ratio = 16.0 / 9.0
+        if avail_w / avail_h > ratio:
+            ch = avail_h
+            cw = int(ch * ratio)
+        else:
+            cw = avail_w
+            ch = int(cw / ratio)
+        self.preview_canvas.place_configure(
+            relx=0.5, rely=0.5, anchor="center", width=cw, height=ch
+        )
 
     def _on_preview_configure(self, event):
         w, h = max(1, event.width), max(1, event.height)
