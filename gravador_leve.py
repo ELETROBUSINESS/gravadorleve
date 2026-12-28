@@ -1214,6 +1214,9 @@ class RecordingSession:
         window_title=None,
         capture_mic=True,
         capture_sys=True,
+        source_scale=1.0,
+        source_ox=0.0,
+        source_oy=0.0,
     ):
         self.ffmpeg_bin = ffmpeg_bin
         self.monitor_idx = monitor_idx
@@ -1225,6 +1228,11 @@ class RecordingSession:
         self.mic_enhance = bool(mic_enhance)
         self.capture_mic = bool(capture_mic)
         self.capture_sys = bool(capture_sys)
+        self.source_scale = float(source_scale)
+        self.source_ox = float(source_ox)
+        self.source_oy = float(source_oy)
+        self._feeder_stop = None
+        self._feeder_thread = None
         self.perf_sampler = perf_sampler
         self.baseline_rows = baseline_rows or []
         self.profile_overlay_path = profile_overlay_path if (profile_overlay_path and os.path.isfile(profile_overlay_path)) else None
@@ -1428,7 +1436,18 @@ class RecordingSession:
             )
 
         queue_args = ["-thread_queue_size", "1024"] if probe_input_thread_queue_size(self.ffmpeg_bin) else []
-        if self.use_ddagrab:
+        if self.window_title:
+            # Usa PrintWindow via pipe rawvideo (evita bloco cinza do gdigrab em Electron/Chrome)
+            video_in = [
+                *queue_args,
+                "-f", "rawvideo",
+                "-pix_fmt", "bgr0",
+                "-s", f"{self.w}x{self.h}",
+                "-r", str(self.fps),
+                "-i", "pipe:0",
+            ]
+            pre_vf = f"format={self.pix_fmt}"
+        elif self.use_ddagrab:
             video_in = [
                 *queue_args,
                 "-f", "lavfi",
@@ -1436,13 +1455,12 @@ class RecordingSession:
             ]
             pre_vf = f"hwdownload,format=bgra,{scale_pad}"
         else:
-            grab_target = f"title={self.window_title}" if self.window_title else "desktop"
             video_in = [
                 *queue_args,
                 "-f", "gdigrab",
                 "-framerate", str(self.fps),
                 "-draw_mouse", "1",
-                "-i", grab_target,
+                "-i", "desktop",
             ]
             pre_vf = scale_pad
 
@@ -1455,7 +1473,9 @@ class RecordingSession:
                 "Inferior direito": f"W-w-{margin}:H-h-{margin}",
             }
             xy = pos_map.get(self.profile_pos, f"{margin}:H-h-{margin}")
-            if self.native_res and self.native_res == (self.w, self.h):
+            if self.window_title:
+                base_chain = "null"
+            elif self.native_res and self.native_res == (self.w, self.h):
                 base_chain = "hwdownload,format=bgra" if self.use_ddagrab else "null"
             else:
                 base_scale = (
@@ -1657,6 +1677,8 @@ class RecordingSession:
                     continue
                 break
 
+            self._start_window_feeder(proc)
+
             with self.lock:
                 self.active_proc = proc
                 self.active_stderr = seg_stderr
@@ -1680,6 +1702,53 @@ class RecordingSession:
         log_error(final_err)
         raise RuntimeError(final_err)
 
+    def _start_window_feeder(self, proc):
+        if not self.window_title or not proc or not proc.stdin:
+            return
+        stop_ev = threading.Event()
+        self._feeder_stop = stop_ev
+        pipe = proc.stdin
+        win_title = self.window_title
+        w, h, fps = self.w, self.h, max(1, int(self.fps))
+        scale = self.source_scale
+        ox, oy = self.source_ox, self.source_oy
+
+        def _loop():
+            cap = ScreenPreviewCapturer()
+            frame_dt = 1.0 / fps
+            next_t = time.perf_counter()
+            last_frame = b"\x00" * (w * h * 4)
+            try:
+                while not stop_ev.is_set() and proc.poll() is None:
+                    now = time.perf_counter()
+                    if now < next_t:
+                        time.sleep(min(0.01, next_t - now))
+                        continue
+                    raw = cap.capture_raw_bgra(
+                        0, w, h, window_title=win_title,
+                        source_scale=scale, source_ox=ox, source_oy=oy,
+                    )
+                    if raw and len(raw) == len(last_frame):
+                        last_frame = raw
+                    try:
+                        pipe.write(last_frame)
+                    except (BrokenPipeError, OSError, ValueError):
+                        break
+                    next_t += frame_dt
+                    if next_t < now - frame_dt:
+                        next_t = now + frame_dt
+            finally:
+                cap.close()
+                try:
+                    pipe.flush()
+                    pipe.close()
+                except Exception:
+                    pass
+
+        t = threading.Thread(target=_loop, daemon=True)
+        self._feeder_thread = t
+        t.start()
+
     def stop_segment(self):
         with self.lock:
             if not self.active_proc:
@@ -1691,6 +1760,10 @@ class RecordingSession:
             proc = self.active_proc
             prog = self.active_progress
             paths = self.active_paths
+            feeder_stop = self._feeder_stop
+            feeder_thread = self._feeder_thread
+            self._feeder_stop = None
+            self._feeder_thread = None
             self.active_mic = None
             self.active_sys = None
             self.active_proc = None
@@ -1702,7 +1775,11 @@ class RecordingSession:
         sys_ok = sys_cap.stop() if sys_cap else False
 
         try:
-            if proc.poll() is None and proc.stdin:
+            if feeder_stop:
+                feeder_stop.set()
+            if feeder_thread:
+                feeder_thread.join(timeout=3)
+            elif proc.poll() is None and proc.stdin:
                 proc.stdin.write(b"q\n")
                 proc.stdin.flush()
                 proc.stdin.close()
@@ -1917,6 +1994,10 @@ class RecordingSession:
             self.perf_monitor = None
 
         with self.lock:
+            if self._feeder_stop:
+                self._feeder_stop.set()
+                self._feeder_stop = None
+            self._feeder_thread = None
             if self.active_mic:
                 try:
                     self.active_mic.stop()
@@ -2800,6 +2881,9 @@ class GravadorApp:
                     res = self._preview_capturer.capture_pil(
                         self._selected_monitor_idx(), min(cw, 960), min(ch, 540),
                         window_title=win_title,
+                        source_scale=self._source_scale,
+                        source_ox=self._source_ox,
+                        source_oy=self._source_oy,
                     )
                     if res:
                         with self._preview_lock:
@@ -2851,16 +2935,6 @@ class GravadorApp:
 
         if pil_res is not None and ImageTk is not None:
             pil_img, pw, ph = pil_res
-            # Aplica zoom e deslocamento estilo OBS quando transform diferente do padrao
-            if abs(self._source_scale - 1.0) > 0.005 or abs(self._source_ox) > 0.002 or abs(self._source_oy) > 0.002:
-                canvas_img = Image.new("RGB", (pw, ph), (0, 0, 0))
-                sw = max(16, int(round(pw * self._source_scale)))
-                sh = max(16, int(round(ph * self._source_scale)))
-                scaled = pil_img.resize((sw, sh), Image.Resampling.BILINEAR)
-                px = int(round((pw - sw) / 2 + self._source_ox * pw))
-                py = int(round((ph - sh) / 2 + self._source_oy * ph))
-                canvas_img.paste(scaled, (px, py))
-                pil_img = canvas_img
             try:
                 if self._preview_photo is None or self._preview_photo_size != (pw, ph) or not isinstance(self._preview_photo, ImageTk.PhotoImage):
                     self._preview_photo = ImageTk.PhotoImage(pil_img)
@@ -4518,6 +4592,9 @@ class GravadorApp:
         win_title = selected_target[len("Janela: "):].strip() if selected_target.startswith("Janela: ") else None
         capture_mic = not bool(self.mic_muted_var.get())
         capture_sys = not bool(self.sys_muted_var.get())
+        src_scale = float(self._source_scale)
+        src_ox = float(self._source_ox)
+        src_oy = float(self._source_oy)
 
         def worker():
             sess = None
@@ -4533,6 +4610,9 @@ class GravadorApp:
                     window_title=win_title,
                     capture_mic=capture_mic,
                     capture_sys=capture_sys,
+                    source_scale=src_scale,
+                    source_ox=src_ox,
+                    source_oy=src_oy,
                 )
                 summary = sess.prepare()
                 sess.start_segment()

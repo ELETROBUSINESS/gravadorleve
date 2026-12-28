@@ -294,7 +294,8 @@ class ScreenPreviewCapturer:
             return False
         self._bits_ptr = bits
         self._old_obj = gdi32.SelectObject(self._mem_dc, self._hbmp)
-        gdi32.SetStretchBltMode(self._mem_dc, COLORONCOLOR)
+        # HALFTONE preserva nitidez de texto em reducoes e zoom (evita serrilhado)
+        gdi32.SetStretchBltMode(self._mem_dc, HALFTONE)
         self._tw = tw
         self._th = th
         return True
@@ -337,7 +338,16 @@ class ScreenPreviewCapturer:
             self._win_dc = None
         self._win_size = (0, 0)
 
-    def _capture_into_dib(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
+    def _capture_into_dib(
+        self,
+        monitor_idx=0,
+        max_width=960,
+        max_height=540,
+        window_title=None,
+        source_scale=1.0,
+        source_ox=0.0,
+        source_oy=0.0,
+    ):
         target_ratio = 16.0 / 9.0
         if max_width / max(1, max_height) > target_ratio:
             th = max(16, int(max_height))
@@ -348,6 +358,8 @@ class ScreenPreviewCapturer:
 
         if not self._ensure_buffers(tw, th):
             return None
+
+        src_scale = max(0.2, min(3.0, float(source_scale)))
 
         if window_title:
             info = find_window_info(window_title)
@@ -365,14 +377,21 @@ class ScreenPreviewCapturer:
             self.last_window_minimized = False
 
             gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
-            scale = min(tw / sw, th / sh)
-            dw = max(1, int(sw * scale))
-            dh = max(1, int(sh * scale))
-            dx = (tw - dw) // 2
-            dy = (th - dh) // 2
-            self.last_content_box = (dx / tw, dy / th, dw / tw, dh / th)
+            fit = min(tw / sw, th / sh)
+            bw = sw * fit
+            bh = sh * fit
+            self.last_content_box = (
+                ((tw - bw) / 2.0) / tw,
+                ((th - bh) / 2.0) / th,
+                bw / tw,
+                bh / th,
+            )
+            dw = max(1, int(round(bw * src_scale)))
+            dh = max(1, int(round(bh * src_scale)))
+            dx = int(round((tw - dw) / 2.0 + float(source_ox) * tw))
+            dy = int(round((th - dh) / 2.0 + float(source_oy) * th))
 
-            # Captura isolada diretamente da janela alvo via PrintWindow (ignora janelas na frente)
+            # Captura isolada diretamente da janela alvo via PrintWindow (evita bloco cinza/janelas na frente)
             captured = False
             if self._ensure_win_buffer(sw, sh):
                 gdi32.PatBlt(self._win_dc, 0, 0, sw, sh, BLACKNESS)
@@ -399,14 +418,21 @@ class ScreenPreviewCapturer:
         if sw <= 0 or sh <= 0:
             return None
 
-        scale = min(tw / sw, th / sh)
-        dw = max(1, int(sw * scale))
-        dh = max(1, int(sh * scale))
-        dx = (tw - dw) // 2
-        dy = (th - dh) // 2
-        self.last_content_box = (dx / tw, dy / th, dw / tw, dh / th)
+        fit = min(tw / sw, th / sh)
+        bw = sw * fit
+        bh = sh * fit
+        self.last_content_box = (
+            ((tw - bw) / 2.0) / tw,
+            ((th - bh) / 2.0) / th,
+            bw / tw,
+            bh / th,
+        )
+        dw = max(1, int(round(bw * src_scale)))
+        dh = max(1, int(round(bh * src_scale)))
+        dx = int(round((tw - dw) / 2.0 + float(source_ox) * tw))
+        dy = int(round((th - dh) / 2.0 + float(source_oy) * th))
 
-        if dx > 0 or dy > 0:
+        if dx > 0 or dy > 0 or dw < tw or dh < th:
             gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
 
         ok = gdi32.StretchBlt(
@@ -418,11 +444,41 @@ class ScreenPreviewCapturer:
             return None
         return tw, th
 
-    def capture_pil(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
-        """Retorna (PIL.Image RGB, largura, altura) com copia minima via DIBSection + BGRX."""
+    def capture_raw_bgra(
+        self,
+        monitor_idx=0,
+        width=1280,
+        height=720,
+        window_title=None,
+        source_scale=1.0,
+        source_ox=0.0,
+        source_oy=0.0,
+    ):
+        """Retorna bytes BGR0 crus (largura x altura x 4) para envio direto ao FFmpeg rawvideo."""
+        dims = self._capture_into_dib(
+            monitor_idx, width, height, window_title, source_scale, source_ox, source_oy
+        )
+        if not dims:
+            return None
+        tw, th = dims
+        return ctypes.string_at(self._bits_ptr.value, tw * th * 4)
+
+    def capture_pil(
+        self,
+        monitor_idx=0,
+        max_width=960,
+        max_height=540,
+        window_title=None,
+        source_scale=1.0,
+        source_ox=0.0,
+        source_oy=0.0,
+    ):
+        """Retorna (PIL.Image RGB, largura, altura) direto da resolucao nativa com HALFTONE."""
         if Image is None:
             return None
-        dims = self._capture_into_dib(monitor_idx, max_width, max_height, window_title)
+        dims = self._capture_into_dib(
+            monitor_idx, max_width, max_height, window_title, source_scale, source_ox, source_oy
+        )
         if not dims:
             return None
         tw, th = dims
