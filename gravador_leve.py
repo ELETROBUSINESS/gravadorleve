@@ -22,6 +22,15 @@ import wave
 
 import pyaudiowpatch as pyaudio
 
+try:
+    from PIL import Image, ImageDraw, ImageFont, ImageTk
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
+    ImageTk = None
+
+from icons import render_icon, render_pill_image
 from profile_avatar import (
     AVATAR_FILENAME_LG,
     AVATAR_FILENAME_SM,
@@ -31,6 +40,7 @@ from profile_avatar import (
     build_profile_overlay_png,
     clear_profile_avatars,
     clear_profile_overlay,
+    first_word_name,
     profile_initials,
 )
 from screen_preview import ScreenPreviewCapturer, get_work_area, list_open_windows
@@ -1202,6 +1212,8 @@ class RecordingSession:
         profile_overlay_path=None,
         profile_pos="Inferior esquerdo",
         window_title=None,
+        capture_mic=True,
+        capture_sys=True,
     ):
         self.ffmpeg_bin = ffmpeg_bin
         self.monitor_idx = monitor_idx
@@ -1211,6 +1223,8 @@ class RecordingSession:
         self.output_dir = output_dir
         self.mic_gain_db = float(mic_gain_db)
         self.mic_enhance = bool(mic_enhance)
+        self.capture_mic = bool(capture_mic)
+        self.capture_sys = bool(capture_sys)
         self.perf_sampler = perf_sampler
         self.baseline_rows = baseline_rows or []
         self.profile_overlay_path = profile_overlay_path if (profile_overlay_path and os.path.isfile(profile_overlay_path)) else None
@@ -1605,7 +1619,7 @@ class RecordingSession:
             mic_cap = None
             sys_cap = None
             audio_errors = []
-            if mic_dev:
+            if mic_dev and self.capture_mic:
                 cap = WavCapture(pa, mic_dev, mic_path)
                 if cap.start():
                     mic_cap = cap
@@ -1613,7 +1627,7 @@ class RecordingSession:
                 elif cap.last_error:
                     audio_errors.append(f"Microfone: {cap.last_error}")
 
-            if sys_dev:
+            if sys_dev and self.capture_sys:
                 cap = WavCapture(pa, sys_dev, sys_path)
                 if cap.start():
                     sys_cap = cap
@@ -2392,23 +2406,27 @@ class GravadorApp:
         self.root.title("Gravador Leve")
         self.root.configure(bg=BG)
         wx, wy, ww, wh = get_work_area()
-        init_w = min(1040, max(420, ww - 80))
-        init_h = min(680, max(460, wh - 80))
+        init_w = min(1040, max(540, ww - 80))
+        init_h = min(740, max(560, wh - 60))
         pos_x = wx + (ww - init_w) // 2
         pos_y = wy + (wh - init_h) // 2
         self.root.geometry(f"{init_w}x{init_h}+{pos_x}+{pos_y}")
-        self.root.minsize(420, 460)
+        self.root.minsize(540, 560)
         self.root.resizable(True, True)
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self._fallback_minimized = False
         self._is_maximized = False
         self._normal_geometry = f"{init_w}x{init_h}+{pos_x}+{pos_y}"
         self._preview_photo = None
+        self._preview_photo_size = (0, 0)
         self._last_preview_ts = 0.0
         self._preview_active = True
         self._preview_capturer = ScreenPreviewCapturer()
         self._preview_size = (800, 450)
         self._latest_ppm = None
+        self._latest_pil = None
+        self._preview_frame_seq = 0
+        self._rendered_frame_seq = -1
         self._preview_lock = threading.Lock()
         self._preview_thread_stop = threading.Event()
         self._preview_img_id = None
@@ -2453,6 +2471,9 @@ class GravadorApp:
         self.mic_gain_var = tk.DoubleVar(value=5.0)
         self.mic_enhance_var = tk.BooleanVar(value=True)
         self.show_badge_var = tk.BooleanVar(value=True)
+        self.show_screen_var = tk.BooleanVar(value=True)
+        self.mic_muted_var = tk.BooleanVar(value=False)
+        self.sys_muted_var = tk.BooleanVar(value=False)
         self.perf_monitor_var = tk.BooleanVar(value=DEFAULT_PERF_MONITOR)
         self.profile_name_var = tk.StringVar(value="")
         self.show_profile_var = tk.BooleanVar(value=True)
@@ -2464,6 +2485,18 @@ class GravadorApp:
         self._avatar_sm_photo = None
         self._overlay_preview_photo = None
         self._profile_overlay_path = None
+        self._profile_expanded = True
+        self._profile_collapse_job = None
+        self._profile_anim_job = None
+        self._profile_pill_photo = None
+        self._profile_cur_w = 34
+        self._profile_full_w = 140
+        self._profile_min_w = 34
+        self._profile_h = 32
+        self._profile_text_full = ""
+        self._profile_has_avatar = False
+        self._profile_initials = "?"
+        self._profile_pill_cache = {}
         self.update_url_var = tk.StringVar(value=DEFAULT_UPDATE_MANIFEST_URL)
         self._update_busy = False
         self._pending_update = None
@@ -2485,6 +2518,7 @@ class GravadorApp:
 
         self._start_hotkey_listener()
         self._tick()
+        self._preview_render_tick()
         atexit.register(self._force_cleanup)
 
         # Adia tarefas pesadas (binarios, limpeza de %TEMP%, WASAPI/PyAudio e preview)
@@ -2619,6 +2653,12 @@ class GravadorApp:
                 self.mic_enhance_var.set(cfg["mic_enhance"])
             if isinstance(cfg.get("show_badge"), bool):
                 self.show_badge_var.set(cfg["show_badge"])
+            if isinstance(cfg.get("show_screen"), bool):
+                self.show_screen_var.set(cfg["show_screen"])
+            if isinstance(cfg.get("mic_muted"), bool):
+                self.mic_muted_var.set(cfg["mic_muted"])
+            if isinstance(cfg.get("sys_muted"), bool):
+                self.sys_muted_var.set(cfg["sys_muted"])
             if isinstance(cfg.get("perf_monitor"), bool):
                 self.perf_monitor_var.set(cfg["perf_monitor"])
             prof_name = cfg.get("profile_name")
@@ -2652,6 +2692,9 @@ class GravadorApp:
                 "mic_gain_db": round(float(self.mic_gain_var.get()), 1),
                 "mic_enhance": bool(self.mic_enhance_var.get()),
                 "show_badge": bool(self.show_badge_var.get()),
+                "show_screen": bool(self.show_screen_var.get()),
+                "mic_muted": bool(self.mic_muted_var.get()),
+                "sys_muted": bool(self.sys_muted_var.get()),
                 "perf_monitor": bool(self.perf_monitor_var.get()),
                 "profile_name": self.profile_name_var.get().strip()[:24],
                 "show_profile": bool(self.show_profile_var.get()),
@@ -2702,29 +2745,32 @@ class GravadorApp:
             return
         if visible:
             if not self.preview_stage.winfo_manager():
-                self.preview_stage.pack(fill="both", expand=True, pady=(6, 14), before=self.ready_controls_row)
+                self.preview_stage.pack(fill="both", expand=True, pady=(6, 0), before=self.ready_controls_row)
             self._last_preview_ts = 0.0
         else:
             self.preview_stage.pack_forget()
             self._preview_photo = None
+            self._preview_photo_size = (0, 0)
             with self._preview_lock:
                 self._latest_ppm = None
+                self._latest_pil = None
             if hasattr(self, "preview_canvas") and self._preview_img_id:
                 self.preview_canvas.itemconfigure(self._preview_img_id, state="hidden")
                 self.preview_canvas.itemconfigure(self.preview_placeholder_id, state="normal")
 
     def _start_preview_thread(self):
         def loop():
+            target_dt = 0.033  # ~30 FPS
             while not self._preview_thread_stop.is_set():
-                if not self._preview_active or self.session:
-                    time.sleep(0.15)
+                if not self._preview_active or self.session or not self.show_screen_var.get():
+                    time.sleep(0.10)
                     continue
                 if not self.views["ready"].winfo_ismapped() or self._is_minimized_win():
-                    time.sleep(0.15)
+                    time.sleep(0.12)
                     continue
                 cw, ch = self._preview_size
                 if cw < 120 or ch < 80:
-                    time.sleep(0.10)
+                    time.sleep(0.08)
                     continue
                 t0 = time.perf_counter()
                 selected_target = self.monitor_var.get().strip()
@@ -2733,45 +2779,96 @@ class GravadorApp:
                     if selected_target.startswith("Janela: ")
                     else None
                 )
-                res = self._preview_capturer.capture_ppm(
-                    self._selected_monitor_idx(), min(cw, 960), min(ch, 540),
-                    window_title=win_title,
-                )
-                if res:
-                    with self._preview_lock:
-                        self._latest_ppm = res
+                if ImageTk is not None:
+                    res = self._preview_capturer.capture_pil(
+                        self._selected_monitor_idx(), min(cw, 960), min(ch, 540),
+                        window_title=win_title,
+                    )
+                    if res:
+                        with self._preview_lock:
+                            self._latest_pil = res
+                            self._preview_frame_seq += 1
+                else:
+                    res = self._preview_capturer.capture_ppm(
+                        self._selected_monitor_idx(), min(cw, 960), min(ch, 540),
+                        window_title=win_title,
+                    )
+                    if res:
+                        with self._preview_lock:
+                            self._latest_ppm = res
+                            self._preview_frame_seq += 1
                 dt = time.perf_counter() - t0
-                sleep_s = max(0.02, 0.085 - dt)
-                time.sleep(sleep_s)
+                sleep_s = target_dt - dt
+                if sleep_s > 0.002:
+                    time.sleep(sleep_s)
 
         threading.Thread(target=loop, daemon=True).start()
 
     def _render_screen_preview(self):
         if not self._preview_active or not hasattr(self, "preview_canvas"):
             return
-        with self._preview_lock:
-            res = self._latest_ppm
-            self._latest_ppm = None
-        if not res:
+        if not self.show_screen_var.get():
+            if self._preview_img_id is not None:
+                self.preview_canvas.itemconfigure(self._preview_img_id, state="hidden")
+            self.preview_canvas.itemconfigure(
+                self.preview_placeholder_id, text="Tela oculta", state="normal"
+            )
             return
-        ppm_bytes, pw, ph = res
+
+        with self._preview_lock:
+            seq = self._preview_frame_seq
+            if seq == self._rendered_frame_seq:
+                return
+            pil_res = self._latest_pil
+            ppm_res = self._latest_ppm
+            self._latest_pil = None
+            self._latest_ppm = None
+            self._rendered_frame_seq = seq
+
         cw = int(self.preview_canvas.winfo_width())
         ch = int(self.preview_canvas.winfo_height())
         if cw < 120 or ch < 80:
             return
-        try:
-            photo = tk.PhotoImage(data=ppm_bytes)
-        except Exception:
-            return
-        self._preview_photo = photo
-        if self._preview_img_id is None:
-            self._preview_img_id = self.preview_canvas.create_image(
-                cw // 2, ch // 2, image=photo, anchor="center", tags="preview_img"
-            )
-            self.preview_canvas.tag_lower(self._preview_img_id)
+
+        if pil_res is not None and ImageTk is not None:
+            pil_img, pw, ph = pil_res
+            try:
+                if self._preview_photo is None or self._preview_photo_size != (pw, ph) or not isinstance(self._preview_photo, ImageTk.PhotoImage):
+                    self._preview_photo = ImageTk.PhotoImage(pil_img)
+                    self._preview_photo_size = (pw, ph)
+                    if self._preview_img_id is None:
+                        self._preview_img_id = self.preview_canvas.create_image(
+                            cw // 2, ch // 2, image=self._preview_photo, anchor="center", tags="preview_img"
+                        )
+                        self.preview_canvas.tag_lower(self._preview_img_id)
+                    else:
+                        self.preview_canvas.itemconfigure(self._preview_img_id, image=self._preview_photo, state="normal")
+                else:
+                    # Reutiliza o mesmo PhotoImage na GPU/Tcl via paste() (sem realocar)
+                    self._preview_photo.paste(pil_img)
+                    self.preview_canvas.itemconfigure(self._preview_img_id, state="normal")
+                self.preview_canvas.coords(self._preview_img_id, cw // 2, ch // 2)
+            except Exception:
+                return
+        elif ppm_res is not None:
+            ppm_bytes, pw, ph = ppm_res
+            try:
+                photo = tk.PhotoImage(data=ppm_bytes)
+            except Exception:
+                return
+            self._preview_photo = photo
+            self._preview_photo_size = (pw, ph)
+            if self._preview_img_id is None:
+                self._preview_img_id = self.preview_canvas.create_image(
+                    cw // 2, ch // 2, image=photo, anchor="center", tags="preview_img"
+                )
+                self.preview_canvas.tag_lower(self._preview_img_id)
+            else:
+                self.preview_canvas.coords(self._preview_img_id, cw // 2, ch // 2)
+                self.preview_canvas.itemconfigure(self._preview_img_id, image=photo, state="normal")
         else:
-            self.preview_canvas.coords(self._preview_img_id, cw // 2, ch // 2)
-            self.preview_canvas.itemconfigure(self._preview_img_id, image=photo, state="normal")
+            return
+
         self.preview_canvas.itemconfigure(self.preview_placeholder_id, state="hidden")
         if hasattr(self, "preview_res_bg_id") and hasattr(self, "preview_res_txt_id"):
             self.preview_canvas.tag_raise(self.preview_res_bg_id)
@@ -2779,57 +2876,62 @@ class GravadorApp:
         if hasattr(self, "preview_profile_id"):
             self.preview_canvas.tag_raise(self.preview_profile_id)
 
+    def _preview_render_tick(self):
+        if self._preview_active and not self.session:
+            if self.views["ready"].winfo_ismapped() and not self._is_minimized_win():
+                self._render_screen_preview()
+        try:
+            self.root.after(25, self._preview_render_tick)
+        except tk.TclError:
+            pass
+
     def _do_drag(self, event):
         if self._is_maximized:
             return
         self.root.geometry(f"+{event.x_root - self._drag_x}+{event.y_root - self._drag_y}")
 
     def _build_shell(self):
-        # Header simples: versao limpa a esquerda, engrenagem sem fundo a direita e pilula de update ao lado
-        self.app_header = tk.Frame(self.root, bg=BG, height=40)
+        # Header limpo: pilula de perfil animada a esquerda, engrenagem Boxicons a direita e update ao lado
+        self.app_header = tk.Frame(self.root, bg=BG, height=44)
         self.app_header.pack(fill="x", padx=24, pady=(10, 0))
 
-        tk.Label(
-            self.app_header, text=APP_VERSION, bg=BG, fg=MUTED,
-            font=("Segoe UI", 9),
-        ).pack(side="left")
+        # Pilula de perfil com bordas arredondadas anti-aliased (sem bordas pixeladas)
+        self.header_profile_canvas = tk.Canvas(
+            self.app_header, width=self._profile_min_w, height=self._profile_h,
+            bg=BG, highlightthickness=0, cursor="hand2",
+        )
+        self._profile_bg_img_id = self.header_profile_canvas.create_image(
+            0, 0, anchor="nw", state="hidden",
+        )
+        self._profile_av_circle_id = self.header_profile_canvas.create_oval(
+            4, 4, 28, 28, fill=SURFACE_HOVER, outline="",
+        )
+        self._profile_av_txt_id = self.header_profile_canvas.create_text(
+            16, 16, text="?", fill=MUTED, font=("Segoe UI", 8, "bold"),
+        )
+        self._profile_av_img_id = self.header_profile_canvas.create_image(
+            16, 16, anchor="center", state="hidden",
+        )
+        self._profile_text_id = self.header_profile_canvas.create_text(
+            36, self._profile_h // 2, text="", fill=TEXT,
+            font=("Segoe UI", 9, "bold"), anchor="w",
+        )
+        self.header_profile_canvas.bind("<Button-1>", lambda e: self._open_settings())
+        self.header_profile_canvas.bind("<Enter>", lambda e: self._on_profile_hover(True))
+        self.header_profile_canvas.bind("<Leave>", lambda e: self._on_profile_hover(False))
 
+        self._cog_icon_muted = render_icon("cog", size=20, color=MUTED)
+        self._cog_icon_white = render_icon("cog", size=20, color=WHITE)
         self.header_gear_btn = tk.Label(
-            self.app_header, text="⚙", bg=BG, fg=MUTED,
-            font=("Segoe UI", 14), padx=4, cursor="hand2",
+            self.app_header, image=self._cog_icon_muted, bg=BG,
+            padx=4, pady=2, cursor="hand2",
         )
         self.header_gear_btn.pack(side="right")
         self.header_gear_btn.bind("<Button-1>", lambda e: self._open_settings())
-        self.header_gear_btn.bind("<Enter>", lambda e: self.header_gear_btn.configure(fg=WHITE))
-        self.header_gear_btn.bind("<Leave>", lambda e: self.header_gear_btn.configure(fg=MUTED))
+        self.header_gear_btn.bind("<Enter>", lambda e: self.header_gear_btn.configure(image=self._cog_icon_white))
+        self.header_gear_btn.bind("<Leave>", lambda e: self.header_gear_btn.configure(image=self._cog_icon_muted))
 
-        # Chip fixo de perfil (quem esta gravando) com tamanho travado para nunca pular layout
-        self.header_profile_chip = tk.Frame(
-            self.app_header, bg=SURFACE, width=156, height=30,
-            highlightbackground=BORDER, highlightthickness=1, cursor="hand2",
-        )
-        self.header_profile_chip.pack_propagate(False)
-        self.header_avatar_canvas = tk.Canvas(
-            self.header_profile_chip, width=24, height=24, bg=SURFACE, highlightthickness=0,
-        )
-        self.header_avatar_canvas.pack(side="left", padx=(4, 6), pady=2)
-        self.header_avatar_circle_id = self.header_avatar_canvas.create_oval(
-            1, 1, 23, 23, fill=SURFACE_HOVER, outline="",
-        )
-        self.header_avatar_txt_id = self.header_avatar_canvas.create_text(
-            12, 12, text="?", fill=MUTED, font=("Segoe UI", 8, "bold"),
-        )
-        self.header_avatar_img_id = self.header_avatar_canvas.create_image(
-            12, 12, anchor="center", state="hidden",
-        )
-        self.header_profile_lbl = tk.Label(
-            self.header_profile_chip, text="", bg=SURFACE, fg=TEXT,
-            font=("Segoe UI", 8, "bold"), anchor="w",
-        )
-        self.header_profile_lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
-        for w in (self.header_profile_chip, self.header_avatar_canvas, self.header_profile_lbl):
-            w.bind("<Button-1>", lambda e: self._open_settings())
-        self._refresh_profile_ui()
+        self._refresh_profile_ui(schedule_collapse=True)
 
         self.update_pill = tk.Canvas(
             self.app_header, width=182, height=30, bg=BG,
@@ -2858,10 +2960,21 @@ class GravadorApp:
         self.views = {}
 
     def _build_ready_view(self):
-        frame = tk.Frame(self.container, bg=BG, padx=24, pady=8)
+        frame = tk.Frame(self.container, bg=BG, padx=24, pady=6)
         self.views["ready"] = frame
 
-        # Stage horizontal: previa ao vivo (esquerda) + medidores verticais (direita)
+        # Icones em cache (estilo Boxicons anti-aliased)
+        self._ic_mic_on = render_icon("microphone", 18, TEXT)
+        self._ic_mic_off = render_icon("microphone-slash", 18, ACCENT)
+        self._ic_vol_on = render_icon("volume", 17, TEXT)
+        self._ic_vol_off = render_icon("volume-mute", 17, MUTED)
+        self._ic_eye_on = render_icon("eye", 17, TEXT)
+        self._ic_eye_off = render_icon("eye-closed", 17, MUTED)
+        self._ic_desktop = render_icon("desktop", 16, MUTED)
+        self._ic_time = render_icon("time", 16, MUTED)
+        self._ic_user = render_icon("user", 16, MUTED)
+
+        # Stage horizontal: previa ao vivo (esquerda) + barra vertical do microfone (direita)
         self.preview_stage = tk.Frame(frame, bg=BG)
 
         self.preview_frame = tk.Frame(self.preview_stage, bg=BG)
@@ -2876,7 +2989,6 @@ class GravadorApp:
         self.preview_placeholder_id = self.preview_canvas.create_text(
             200, 120, text="Prévia ao vivo", fill=MUTED, font=("Segoe UI", 11),
         )
-        # Badge discreto com resolucao no canto inferior direito da propria previa
         self.preview_res_bg_id = self.preview_canvas.create_rectangle(
             0, 0, 1, 1, fill="#0B0B0D", outline="",
         )
@@ -2888,29 +3000,23 @@ class GravadorApp:
         )
         self.preview_canvas.bind("<Configure>", self._on_preview_configure)
 
-        # Barras verticais minimalistas ao lado da previa (Mic e PC)
-        meter_panel = tk.Frame(self.preview_stage, bg=BG, width=54)
+        # Barra lateral: apenas microfone + icone clicavel para mutar
+        meter_panel = tk.Frame(self.preview_stage, bg=BG, width=36)
         meter_panel.pack(side="right", fill="y", padx=(14, 0))
         meter_panel.pack_propagate(False)
 
-        cols = tk.Frame(meter_panel, bg=BG)
-        cols.pack(fill="both", expand=True, pady=(6, 4))
+        self.ready_mic_bar = VerticalBar(meter_panel, width=6, height=160)
+        self.ready_mic_bar.pack(fill="y", expand=True, pady=(6, 8))
 
-        mic_col = tk.Frame(cols, bg=BG)
-        mic_col.pack(side="left", fill="y", expand=True)
-        self.ready_mic_bar = VerticalBar(mic_col, width=6, height=160)
-        self.ready_mic_bar.pack(fill="y", expand=True)
-        tk.Label(mic_col, text="Mic", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(pady=(6, 0))
+        self.side_mic_mute_btn = tk.Label(
+            meter_panel, image=self._ic_mic_on, bg=BG, cursor="hand2", pady=2,
+        )
+        self.side_mic_mute_btn.pack()
+        self.side_mic_mute_btn.bind("<Button-1>", lambda e: self._toggle_mic_mute())
 
-        sys_col = tk.Frame(cols, bg=BG)
-        sys_col.pack(side="right", fill="y", expand=True)
-        self.ready_sys_bar = VerticalBar(sys_col, width=6, height=160)
-        self.ready_sys_bar.pack(fill="y", expand=True)
-        tk.Label(sys_col, text="PC", bg=BG, fg=MUTED, font=("Segoe UI", 8)).pack(pady=(6, 0))
-
-        # Linha principal: tempo | botao Gravar | atalho
+        # Linha principal: tempo | botao Gravar | atalho (sempre com gap da previa)
         self.ready_controls_row = tk.Frame(frame, bg=BG)
-        self.ready_controls_row.pack(pady=(12, 10))
+        self.ready_controls_row.pack(pady=(12, 12))
 
         self.ready_timer_lbl = tk.Label(
             self.ready_controls_row, text="00:00", bg=BG, fg=MUTED,
@@ -2919,12 +3025,12 @@ class GravadorApp:
         self.ready_timer_lbl.pack(side="left", padx=(0, 18))
 
         self.start_pill = tk.Canvas(
-            self.ready_controls_row, width=136, height=46, bg=BG,
+            self.ready_controls_row, width=136, height=44, bg=BG,
             highlightthickness=0, cursor="hand2",
         )
-        self._draw_pill(self.start_pill, 136, 46, ACCENT)
+        self._draw_pill(self.start_pill, 136, 44, ACCENT)
         self.start_pill_text = self.start_pill.create_text(
-            68, 23, text="Gravar", fill=WHITE, font=("Segoe UI", 12, "bold"),
+            68, 22, text="Gravar", fill=WHITE, font=("Segoe UI", 12, "bold"),
         )
         self.start_pill.pack(side="left")
         self.start_pill.bind("<Button-1>", lambda e: self._on_start_click())
@@ -2941,15 +3047,184 @@ class GravadorApp:
         )
         self.ready_hotkey_lbl.pack(side="left", padx=(18, 0))
 
-        footer = tk.Frame(frame, bg=BG)
-        footer.pack(side="bottom", fill="x", pady=(0, 8))
-        self.folder_label = tk.Label(
-            footer, text="", bg=BG, fg=MUTED, font=("Segoe UI", 9), cursor="hand2"
+        # Dois blocos estilo OBS simplificado: Tela | Audio
+        dock_row = tk.Frame(frame, bg=BG)
+        dock_row.pack(fill="x", pady=(0, 8))
+        dock_row.grid_columnconfigure(0, weight=1, uniform="dock")
+        dock_row.grid_columnconfigure(1, weight=1, uniform="dock")
+
+        # --- Bloco 1: Tela ---
+        screen_card = tk.Frame(
+            dock_row, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1,
         )
-        self.folder_label.pack(side="left")
-        self.folder_label.bind("<Button-1>", lambda e: self._open_settings())
-        self._refresh_folder_label()
+        screen_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
+
+        screen_hdr = tk.Frame(screen_card, bg=SURFACE, padx=12, pady=8)
+        screen_hdr.pack(fill="x")
+        tk.Label(
+            screen_hdr, text="Tela", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+
+        def _capture_options():
+            wins = [f"Janela: {t}" for t in list_open_windows()]
+            return [*self.mon_opts, *wins]
+
+        src_dd = DarkDropdown(
+            screen_hdr, self.monitor_var, _capture_options(),
+            on_change=lambda _v: self._save_config(),
+            values_provider=_capture_options,
+            bg=BG,
+        )
+        src_dd.configure(width=185)
+        src_dd.pack_propagate(False)
+        src_dd.pack(side="right")
+
+        tk.Frame(screen_card, bg=BORDER, height=1).pack(fill="x")
+
+        screen_list = tk.Frame(screen_card, bg=SURFACE, padx=10, pady=6)
+        screen_list.pack(fill="both", expand=True)
+
+        self._screen_eye_btns = {}
+        self._screen_row_lbls = {}
+
+        def _add_screen_item(key, icon_img, label_text, var, on_toggle):
+            row = tk.Frame(screen_list, bg=SURFACE, pady=5, padx=4)
+            row.pack(fill="x")
+            tk.Label(row, image=icon_img, bg=SURFACE).pack(side="left", padx=(0, 8))
+            lbl = tk.Label(
+                row, text=label_text, bg=SURFACE, fg=TEXT,
+                font=("Segoe UI", 9), anchor="w",
+            )
+            lbl.pack(side="left", fill="x", expand=True)
+            eye = tk.Label(row, image=self._ic_eye_on, bg=SURFACE, cursor="hand2", padx=4)
+            eye.pack(side="right")
+
+            def _toggle(_e=None):
+                var.set(not var.get())
+                on_toggle()
+                self._sync_dock_ui()
+                self._save_config()
+
+            eye.bind("<Button-1>", _toggle)
+            self._screen_eye_btns[key] = (eye, var)
+            self._screen_row_lbls[key] = lbl
+
+        _add_screen_item(
+            "screen", self._ic_desktop, "Monitor", self.show_screen_var,
+            self._on_screen_visibility_toggle,
+        )
+        _add_screen_item(
+            "badge", self._ic_time, "Tempo de gravação", self.show_badge_var,
+            lambda: None,
+        )
+        _add_screen_item(
+            "profile", self._ic_user, "Perfil", self.show_profile_in_video_var,
+            self._layout_preview_profile,
+        )
+
+        # --- Bloco 2: Audio ---
+        audio_card = tk.Frame(
+            dock_row, bg=SURFACE, highlightbackground=BORDER, highlightthickness=1,
+        )
+        audio_card.grid(row=0, column=1, sticky="nsew", padx=(6, 0))
+
+        audio_hdr = tk.Frame(audio_card, bg=SURFACE, padx=12, pady=10)
+        audio_hdr.pack(fill="x")
+        tk.Label(
+            audio_hdr, text="Áudio", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 9, "bold"),
+        ).pack(side="left")
+        tk.Label(
+            audio_hdr, text="Faixas separadas", bg=SURFACE, fg=MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side="right")
+
+        tk.Frame(audio_card, bg=BORDER, height=1).pack(fill="x")
+
+        audio_list = tk.Frame(audio_card, bg=SURFACE, padx=12, pady=10)
+        audio_list.pack(fill="both", expand=True)
+
+        # Faixa Microfone
+        mic_row = tk.Frame(audio_list, bg=SURFACE)
+        mic_row.pack(fill="x", pady=(2, 12))
+        self.dock_mic_btn = tk.Label(mic_row, image=self._ic_mic_on, bg=SURFACE, cursor="hand2")
+        self.dock_mic_btn.pack(side="left", padx=(0, 8))
+        self.dock_mic_btn.bind("<Button-1>", lambda e: self._toggle_mic_mute())
+        mic_meta = tk.Frame(mic_row, bg=SURFACE)
+        mic_meta.pack(side="left", fill="x", expand=True)
+        self.dock_mic_lbl = tk.Label(
+            mic_meta, text="Microfone", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 9), anchor="w",
+        )
+        self.dock_mic_lbl.pack(fill="x")
+        self.dock_mic_bar = MinimalBar(mic_meta, height=4)
+        self.dock_mic_bar.configure(bg=SURFACE)
+        self.dock_mic_bar.pack(fill="x", pady=(4, 0))
+
+        # Faixa Som do PC
+        sys_row = tk.Frame(audio_list, bg=SURFACE)
+        sys_row.pack(fill="x")
+        self.dock_sys_btn = tk.Label(sys_row, image=self._ic_vol_on, bg=SURFACE, cursor="hand2")
+        self.dock_sys_btn.pack(side="left", padx=(0, 8))
+        self.dock_sys_btn.bind("<Button-1>", lambda e: self._toggle_sys_mute())
+        sys_meta = tk.Frame(sys_row, bg=SURFACE)
+        sys_meta.pack(side="left", fill="x", expand=True)
+        self.dock_sys_lbl = tk.Label(
+            sys_meta, text="Som do PC", bg=SURFACE, fg=TEXT,
+            font=("Segoe UI", 9), anchor="w",
+        )
+        self.dock_sys_lbl.pack(fill="x")
+        self.dock_sys_bar = MinimalBar(sys_meta, height=4)
+        self.dock_sys_bar.configure(bg=SURFACE)
+        self.dock_sys_bar.pack(fill="x", pady=(4, 0))
+
+        self._sync_dock_ui()
         self._refresh_ready_meta()
+
+    def _on_screen_visibility_toggle(self):
+        if self.show_screen_var.get():
+            with self._preview_lock:
+                self._rendered_frame_seq = -1
+            self.preview_canvas.itemconfigure(self.preview_placeholder_id, text="Prévia ao vivo")
+        else:
+            if self._preview_img_id is not None:
+                self.preview_canvas.itemconfigure(self._preview_img_id, state="hidden")
+            self.preview_canvas.itemconfigure(
+                self.preview_placeholder_id, text="Tela oculta", state="normal"
+            )
+
+    def _toggle_mic_mute(self):
+        self.mic_muted_var.set(not self.mic_muted_var.get())
+        self._sync_dock_ui()
+        self._save_config()
+
+    def _toggle_sys_mute(self):
+        self.sys_muted_var.set(not self.sys_muted_var.get())
+        self._sync_dock_ui()
+        self._save_config()
+
+    def _sync_dock_ui(self):
+        mic_muted = bool(self.mic_muted_var.get())
+        sys_muted = bool(self.sys_muted_var.get())
+        if hasattr(self, "side_mic_mute_btn"):
+            self.side_mic_mute_btn.configure(image=self._ic_mic_off if mic_muted else self._ic_mic_on)
+        if hasattr(self, "dock_mic_btn"):
+            self.dock_mic_btn.configure(image=self._ic_mic_off if mic_muted else self._ic_mic_on)
+            self.dock_mic_lbl.configure(fg=MUTED if mic_muted else TEXT)
+            if mic_muted:
+                self.ready_mic_bar.set_paused(True)
+                self.dock_mic_bar.set_paused(True)
+        if hasattr(self, "dock_sys_btn"):
+            self.dock_sys_btn.configure(image=self._ic_vol_off if sys_muted else self._ic_vol_on)
+            self.dock_sys_lbl.configure(fg=MUTED if sys_muted else TEXT)
+            if sys_muted:
+                self.dock_sys_bar.set_paused(True)
+        if hasattr(self, "_screen_eye_btns"):
+            for key, (eye, var) in self._screen_eye_btns.items():
+                on = bool(var.get())
+                eye.configure(image=self._ic_eye_on if on else self._ic_eye_off)
+                self._screen_row_lbls[key].configure(fg=TEXT if on else MUTED)
 
     def _on_preview_stage_configure(self, event):
         avail_w = max(160, int(event.width))
@@ -3190,8 +3465,14 @@ class GravadorApp:
         self._save_config()
 
     def _refresh_folder_label(self):
-        folder_name = os.path.basename(self.output_dir.get().rstrip("\\/")) or self.output_dir.get()
-        self.folder_label.configure(text=f"Salvando em {folder_name}")
+        if not hasattr(self, "folder_label"):
+            return
+        try:
+            if self.folder_label.winfo_exists():
+                folder_name = os.path.basename(self.output_dir.get().rstrip("\\/")) or self.output_dir.get()
+                self.folder_label.configure(text=f"Salvando em {folder_name}")
+        except tk.TclError:
+            pass
 
     def _copy_perf_report(self):
         if not self.last_perf_summary:
@@ -3241,30 +3522,163 @@ class GravadorApp:
             self._overlay_preview_photo = None
         self._layout_preview_profile()
 
-    def _refresh_profile_ui(self, editor_canvas=None):
-        name = self.profile_name_var.get().strip()[:24]
-        initials = profile_initials(name)
-        display_name = name if len(name) <= 15 else (name[:14] + "…")
-        show = bool(self.show_profile_var.get()) and bool(name or os.path.isfile(os.path.join(APP_DATA_DIR, AVATAR_FILENAME_SM)))
+    def _draw_profile_pill_frame(self, width):
+        if not hasattr(self, "header_profile_canvas"):
+            return
+        w = max(self._profile_min_w, int(round(width)))
+        h = self._profile_h
+        self._profile_cur_w = w
+        self.header_profile_canvas.configure(width=w, height=h)
+
+        # Cache de pilulas arredondadas anti-aliased por largura inteira (evita serrilhado)
+        pill_photo = self._profile_pill_cache.get(w)
+        if pill_photo is None:
+            if len(self._profile_pill_cache) > 80:
+                self._profile_pill_cache.clear()
+            img = render_pill_image(w, h, bg_color=SURFACE, border_color=None, border_width=0)
+            pill_photo = ImageTk.PhotoImage(img)
+            self._profile_pill_cache[w] = pill_photo
+        self._profile_pill_photo = pill_photo
+        self.header_profile_canvas.itemconfigure(
+            self._profile_bg_img_id, image=pill_photo, state="normal"
+        )
+        self.header_profile_canvas.tag_lower(self._profile_bg_img_id)
+
+        # Avatar sempre centralizado a esquerda (recolhido fica exatamente no centro do circulo)
+        cx = 17
+        cy = h // 2
+        if self._profile_has_avatar and self._avatar_sm_photo:
+            self.header_profile_canvas.coords(self._profile_av_img_id, cx, cy)
+            self.header_profile_canvas.itemconfigure(
+                self._profile_av_img_id, image=self._avatar_sm_photo, state="normal"
+            )
+            self.header_profile_canvas.itemconfigure(self._profile_av_txt_id, state="hidden")
+            self.header_profile_canvas.itemconfigure(self._profile_av_circle_id, state="hidden")
+        else:
+            self.header_profile_canvas.coords(self._profile_av_circle_id, cx - 12, cy - 12, cx + 12, cy + 12)
+            self.header_profile_canvas.coords(self._profile_av_txt_id, cx, cy)
+            self.header_profile_canvas.itemconfigure(self._profile_av_img_id, state="hidden")
+            self.header_profile_canvas.itemconfigure(self._profile_av_circle_id, state="normal")
+            self.header_profile_canvas.itemconfigure(
+                self._profile_av_txt_id, text=self._profile_initials, state="normal"
+            )
+
+        # Mostra/oculta o texto conforme espaco disponivel durante a animacao
+        avail = w - 42
+        if avail > 12 and self._profile_text_full:
+            self.header_profile_canvas.coords(self._profile_text_id, 35, cy)
+            self.header_profile_canvas.itemconfigure(
+                self._profile_text_id, text=self._profile_text_full, state="normal"
+            )
+        else:
+            self.header_profile_canvas.itemconfigure(self._profile_text_id, state="hidden")
+
+    def _animate_profile_width(self, target_w, duration_ms=260):
+        if self._profile_anim_job:
+            try:
+                self.root.after_cancel(self._profile_anim_job)
+            except Exception:
+                pass
+            self._profile_anim_job = None
+        start_w = float(self._profile_cur_w)
+        delta = float(target_w) - start_w
+        if abs(delta) < 1.0:
+            self._draw_profile_pill_frame(target_w)
+            return
+        steps = 12
+        interval = max(14, int(duration_ms / steps))
+        state = {"i": 0}
+
+        def _step():
+            state["i"] += 1
+            t = min(1.0, state["i"] / float(steps))
+            # Ease-out cubic
+            eased = 1.0 - (1.0 - t) ** 3
+            cur = start_w + delta * eased
+            self._draw_profile_pill_frame(cur)
+            if state["i"] < steps:
+                try:
+                    self._profile_anim_job = self.root.after(interval, _step)
+                except tk.TclError:
+                    self._profile_anim_job = None
+            else:
+                self._profile_anim_job = None
+
+        _step()
+
+    def _cancel_profile_collapse(self):
+        if self._profile_collapse_job:
+            try:
+                self.root.after_cancel(self._profile_collapse_job)
+            except Exception:
+                pass
+            self._profile_collapse_job = None
+
+    def _schedule_profile_collapse(self, delay_ms=3000):
+        self._cancel_profile_collapse()
+        if not self._profile_text_full:
+            return
+        try:
+            self._profile_collapse_job = self.root.after(delay_ms, self._collapse_profile_chip)
+        except tk.TclError:
+            pass
+
+    def _collapse_profile_chip(self):
+        self._profile_collapse_job = None
+        self._profile_expanded = False
+        self._animate_profile_width(self._profile_min_w, duration_ms=280)
+
+    def _on_profile_hover(self, entering):
+        if not self._profile_text_full:
+            return
+        if entering:
+            self._cancel_profile_collapse()
+            if not self._profile_expanded:
+                self._profile_expanded = True
+                self._animate_profile_width(self._profile_full_w, duration_ms=220)
+        else:
+            self._schedule_profile_collapse(delay_ms=1200)
+
+    def _measure_profile_greeting_width(self, text):
+        if not text:
+            return self._profile_min_w
+        try:
+            import tkinter.font as tkfont
+            f = tkfont.Font(family="Segoe UI", size=9, weight="bold")
+            tw = f.measure(text)
+            return max(self._profile_min_w, 36 + tw + 14)
+        except Exception:
+            return max(self._profile_min_w, 36 + len(text) * 7 + 14)
+
+    def _refresh_profile_ui(self, editor_canvas=None, schedule_collapse=False):
+        raw_name = self.profile_name_var.get().strip()[:24]
+        short_name = first_word_name(raw_name)
+        initials = profile_initials(raw_name)
+        greeting = f"Olá, {short_name}" if short_name else ""
+        has_avatar = os.path.isfile(os.path.join(APP_DATA_DIR, AVATAR_FILENAME_SM))
+        show = bool(self.show_profile_var.get()) and bool(short_name or has_avatar)
 
         sm_photo = self._load_avatar_photo(AVATAR_FILENAME_SM)
         self._avatar_sm_photo = sm_photo
+        self._profile_has_avatar = bool(sm_photo)
+        self._profile_initials = initials
+        self._profile_text_full = greeting
+        self._profile_full_w = self._measure_profile_greeting_width(greeting)
 
-        if hasattr(self, "header_profile_chip"):
+        if hasattr(self, "header_profile_canvas"):
             if show:
-                self.header_profile_lbl.configure(text=display_name or "Sem nome")
-                if sm_photo:
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_img_id, image=sm_photo, state="normal")
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_txt_id, state="hidden")
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_circle_id, state="hidden")
+                if not self.header_profile_canvas.winfo_manager():
+                    self.header_profile_canvas.pack(side="left")
+                if schedule_collapse and greeting:
+                    self._profile_expanded = True
+                    self._draw_profile_pill_frame(self._profile_full_w)
+                    self._schedule_profile_collapse(3000)
                 else:
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_img_id, state="hidden")
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_circle_id, state="normal")
-                    self.header_avatar_canvas.itemconfigure(self.header_avatar_txt_id, text=initials, state="normal")
-                if not self.header_profile_chip.winfo_manager():
-                    self.header_profile_chip.pack(side="right", padx=(0, 12))
+                    target = self._profile_full_w if (self._profile_expanded and greeting) else self._profile_min_w
+                    self._draw_profile_pill_frame(target)
             else:
-                self.header_profile_chip.pack_forget()
+                self._cancel_profile_collapse()
+                self.header_profile_canvas.pack_forget()
 
         if editor_canvas and editor_canvas.winfo_exists():
             lg_photo = self._load_avatar_photo(AVATAR_FILENAME_LG)
@@ -3274,7 +3688,7 @@ class GravadorApp:
                 editor_canvas.create_image(32, 32, image=lg_photo, anchor="center")
             else:
                 editor_canvas.create_oval(1, 1, 63, 63, fill=SURFACE_HOVER, outline=BORDER, width=1)
-                editor_canvas.create_text(32, 32, text=initials if name else "+", fill=MUTED, font=("Segoe UI", 16, "bold"))
+                editor_canvas.create_text(32, 32, text=initials if raw_name else "+", fill=MUTED, font=("Segoe UI", 16, "bold"))
 
     def _open_settings(self):
         if hasattr(self, "help_tooltip"):
@@ -3521,9 +3935,15 @@ class GravadorApp:
             self._rebuild_profile_overlay()
             self._refresh_folder_label()
             self._refresh_ready_meta()
-            self._refresh_profile_ui()
+            self._refresh_profile_ui(schedule_collapse=True)
+            self._sync_dock_ui()
             self._save_config()
             win.destroy()
+
+        tk.Label(
+            body, text=f"Gravador Leve • v{APP_VERSION}", bg=BG, fg=MUTED,
+            font=("Segoe UI", 8),
+        ).pack(side="bottom", pady=(8, 0))
 
         tk.Button(
             body, text="Salvar ajustes", command=close_and_save,
@@ -3831,6 +4251,8 @@ class GravadorApp:
 
         selected_target = self.monitor_var.get().strip()
         win_title = selected_target[len("Janela: "):].strip() if selected_target.startswith("Janela: ") else None
+        capture_mic = not bool(self.mic_muted_var.get())
+        capture_sys = not bool(self.sys_muted_var.get())
 
         def worker():
             sess = None
@@ -3844,6 +4266,8 @@ class GravadorApp:
                     profile_overlay_path=overlay_path,
                     profile_pos=profile_pos,
                     window_title=win_title,
+                    capture_mic=capture_mic,
+                    capture_sys=capture_sys,
                 )
                 summary = sess.prepare()
                 sess.start_segment()
@@ -4075,15 +4499,16 @@ class GravadorApp:
 
         if self.views["ready"].winfo_ismapped() and not self._is_minimized_win():
             gain = float(self.mic_gain_var.get())
-            mic_db = self.preview_mic.level_db if self.preview_mic else DB_MIN
-            sys_db = self.preview_sys.level_db if self.preview_sys else DB_MIN
+            mic_muted = bool(self.mic_muted_var.get())
+            sys_muted = bool(self.sys_muted_var.get())
+            mic_db = DB_MIN if mic_muted else (self.preview_mic.level_db if self.preview_mic else DB_MIN)
+            sys_db = DB_MIN if sys_muted else (self.preview_sys.level_db if self.preview_sys else DB_MIN)
             mic_display_db = DB_MIN if mic_db <= DB_MIN + 0.5 else min(DB_MAX, mic_db + gain)
             self.ready_mic_bar.set_db(mic_display_db)
-            self.ready_sys_bar.set_db(sys_db)
-
-            # Renderiza o ultimo frame capturado pela thread de previa (baixa latencia)
-            if self._preview_active:
-                self._render_screen_preview()
+            if hasattr(self, "dock_mic_bar"):
+                self.dock_mic_bar.set_db(mic_display_db)
+            if hasattr(self, "dock_sys_bar"):
+                self.dock_sys_bar.set_db(sys_db)
 
             # Amostra de linha de base (apenas em memoria, a cada 2s)
             if self.perf_monitor_var.get() and self.sampler:
@@ -4094,7 +4519,7 @@ class GravadorApp:
                     m["timestamp"] = datetime.now().strftime("%H:%M:%S")
                     self._baseline_samples.append(m)
 
-            self.root.after(80, self._tick)
+            self.root.after(60, self._tick)
             return
 
         self.root.after(300, self._tick)

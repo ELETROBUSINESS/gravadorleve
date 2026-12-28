@@ -4,6 +4,11 @@
 import ctypes
 from ctypes import wintypes
 
+try:
+    from PIL import Image
+except ImportError:
+    Image = None
+
 user32 = ctypes.windll.user32
 gdi32 = ctypes.windll.gdi32
 
@@ -14,6 +19,16 @@ COLORONCOLOR = 3
 DIB_RGB_COLORS = 0
 BI_RGB = 0
 SPI_GETWORKAREA = 0x0030
+
+gdi32.CreateDIBSection.argtypes = [
+    wintypes.HDC,
+    ctypes.c_void_p,
+    wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p),
+    wintypes.HANDLE,
+    wintypes.DWORD,
+]
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 
 
 class RECT(ctypes.Structure):
@@ -180,16 +195,16 @@ def find_window_rect(target_title):
 
 
 class ScreenPreviewCapturer:
-    """Mantem DC, bitmap e buffer reutilizaveis para reduzir latencia da previa."""
+    """Mantem DC e DIBSection reutilizaveis para captura de baixissima latencia."""
 
     def __init__(self):
         self._src_dc = None
         self._mem_dc = None
         self._hbmp = None
         self._old_obj = None
+        self._bits_ptr = ctypes.c_void_p()
         self._tw = 0
         self._th = 0
-        self._bgra = None
         self._rgb = None
         self._header = b""
         self._bmi = BITMAPINFO()
@@ -197,6 +212,8 @@ class ScreenPreviewCapturer:
         self._bmi.bmiHeader.biPlanes = 1
         self._bmi.bmiHeader.biBitCount = 32
         self._bmi.bmiHeader.biCompression = BI_RGB
+        self._cached_rects = []
+        self._cached_rects_ts = 0.0
 
     def _ensure_buffers(self, tw, th):
         if self._src_dc and self._mem_dc and self._hbmp and self._tw == tw and self._th == th:
@@ -209,23 +226,40 @@ class ScreenPreviewCapturer:
         if not self._mem_dc:
             self.close()
             return False
-        self._hbmp = gdi32.CreateCompatibleBitmap(self._src_dc, tw, th)
-        if not self._hbmp:
+        self._bmi.bmiHeader.biWidth = tw
+        self._bmi.bmiHeader.biHeight = -th  # top-down: sem inversao vertical
+        self._bmi.bmiHeader.biSizeImage = tw * th * 4
+        bits = ctypes.c_void_p()
+        self._hbmp = gdi32.CreateDIBSection(
+            self._src_dc,
+            ctypes.byref(self._bmi),
+            DIB_RGB_COLORS,
+            ctypes.byref(bits),
+            None,
+            0,
+        )
+        if not self._hbmp or not bits.value:
             self.close()
             return False
+        self._bits_ptr = bits
         self._old_obj = gdi32.SelectObject(self._mem_dc, self._hbmp)
         gdi32.SetStretchBltMode(self._mem_dc, COLORONCOLOR)
-        self._bmi.bmiHeader.biWidth = tw
-        self._bmi.bmiHeader.biHeight = -th
-        self._bgra = (ctypes.c_ubyte * (tw * th * 4))()
-        self._rgb = bytearray(tw * th * 3)
-        self._header = f"P6\n{tw} {th}\n255\n".encode("ascii")
         self._tw = tw
         self._th = th
         return True
 
-    def capture_ppm(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
-        # Destino fixo na proporcao 16:9 (sem variacao de tamanho)
+    def _get_target_rect(self, monitor_idx, window_title):
+        if window_title:
+            return find_window_rect(window_title)
+        import time
+        now = time.perf_counter()
+        if not self._cached_rects or (now - self._cached_rects_ts) > 2.0:
+            self._cached_rects = get_monitor_rects()
+            self._cached_rects_ts = now
+        idx = monitor_idx if 0 <= monitor_idx < len(self._cached_rects) else 0
+        return self._cached_rects[idx]
+
+    def _capture_into_dib(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
         target_ratio = 16.0 / 9.0
         if max_width / max(1, max_height) > target_ratio:
             th = max(16, int(max_height))
@@ -234,47 +268,58 @@ class ScreenPreviewCapturer:
             tw = max(16, int(max_width))
             th = max(16, int(tw / target_ratio))
 
-        if window_title:
-            win_rect = find_window_rect(window_title)
-            if not win_rect:
-                return None
-            sx, sy, sw, sh = win_rect
-        else:
-            rects = get_monitor_rects()
-            idx = monitor_idx if 0 <= monitor_idx < len(rects) else 0
-            sx, sy, sw, sh = rects[idx]
-
+        rect = self._get_target_rect(monitor_idx, window_title)
+        if not rect:
+            return None
+        sx, sy, sw, sh = rect
         if sw <= 0 or sh <= 0:
             return None
 
         if not self._ensure_buffers(tw, th):
             return None
 
-        # Preenche fundo de preto (barras pretas quando janela for menor/diferente de 16:9)
-        gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
-
-        # Ajusta preservando proporcao e centraliza dentro do frame 16:9
         scale = min(tw / sw, th / sh)
         dw = max(1, int(sw * scale))
         dh = max(1, int(sh * scale))
         dx = (tw - dw) // 2
         dy = (th - dh) // 2
 
+        if dx > 0 or dy > 0:
+            gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
+
+        # SRCCOPY sem CAPTUREBLT reduz significativamente o overhead no DWM do Windows
         ok = gdi32.StretchBlt(
             self._mem_dc, dx, dy, dw, dh,
             self._src_dc, sx, sy, sw, sh,
-            SRCCOPY | CAPTUREBLT,
+            SRCCOPY,
         )
         if not ok:
             return None
+        return tw, th
 
-        lines = gdi32.GetDIBits(
-            self._mem_dc, self._hbmp, 0, th, self._bgra, ctypes.byref(self._bmi), DIB_RGB_COLORS
-        )
-        if lines != th:
+    def capture_pil(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
+        """Retorna (PIL.Image RGB, largura, altura) com copia minima via DIBSection + BGRX."""
+        if Image is None:
             return None
+        dims = self._capture_into_dib(monitor_idx, max_width, max_height, window_title)
+        if not dims:
+            return None
+        tw, th = dims
+        size = tw * th * 4
+        raw = ctypes.string_at(self._bits_ptr.value, size)
+        img = Image.frombuffer("RGB", (tw, th), raw, "raw", "BGRX", 0, 1)
+        return img, tw, th
 
-        raw = memoryview(self._bgra).tobytes()
+    def capture_ppm(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
+        dims = self._capture_into_dib(monitor_idx, max_width, max_height, window_title)
+        if not dims:
+            return None
+        tw, th = dims
+        size = tw * th * 4
+        raw = ctypes.string_at(self._bits_ptr.value, size)
+        if self._rgb is None or len(self._rgb) != tw * th * 3:
+            self._rgb = bytearray(tw * th * 3)
+            self._header = f"P6\n{tw} {th}\n255\n".encode("ascii")
         rgb = self._rgb
         rgb[0::3] = raw[2::4]
         rgb[1::3] = raw[1::4]
@@ -294,9 +339,9 @@ class ScreenPreviewCapturer:
         if self._src_dc:
             user32.ReleaseDC(None, self._src_dc)
             self._src_dc = None
+        self._bits_ptr = ctypes.c_void_p()
         self._tw = 0
         self._th = 0
-        self._bgra = None
         self._rgb = None
         self._header = b""
 

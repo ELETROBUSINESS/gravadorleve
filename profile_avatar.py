@@ -1,8 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Helpers para foto circular, iniciais e overlay PNG do perfil usando FFmpeg."""
+"""Helpers para foto circular, iniciais e overlay PNG do perfil com anti-aliasing via Pillow."""
 
 import os
 import subprocess
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+except ImportError:
+    Image = None
+    ImageDraw = None
+    ImageFont = None
 
 AVATAR_FILENAME_LG = "profile_avatar_64.png"
 AVATAR_FILENAME_SM = "profile_avatar_24.png"
@@ -21,6 +28,14 @@ OVERLAY_SIZES = {
     "Médio": (42, 20, 56, 10, 12),
     "Grande": (52, 24, 68, 12, 14),
 }
+
+
+def first_word_name(name):
+    """Retorna apenas a primeira palavra do nome (ex: 'matheus games' -> 'matheus')."""
+    clean = (name or "").strip()
+    if not clean:
+        return ""
+    return clean.split()[0][:18]
 
 
 def profile_initials(name):
@@ -57,7 +72,41 @@ def _find_windows_font():
     return ""
 
 
+def _find_windows_font_path():
+    candidates = (
+        r"C:\Windows\Fonts\segoeuib.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    )
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return ""
+
+
+def _render_round_png_pil(src_path, dst_path, size):
+    scale = 4
+    with Image.open(src_path) as raw:
+        im = raw.convert("RGBA")
+    w, h = im.size
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    im = im.crop((left, top, left + side, top + side))
+    hi = size * scale
+    im = im.resize((hi, hi), Image.Resampling.LANCZOS)
+    mask = Image.new("L", (hi, hi), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, hi - 1, hi - 1), fill=255)
+    im.putalpha(mask)
+    im = im.resize((size, size), Image.Resampling.LANCZOS)
+    im.save(dst_path, "PNG")
+
+
 def _render_round_png(ffmpeg_bin, src_path, dst_path, size):
+    if Image is not None:
+        _render_round_png_pil(src_path, dst_path, size)
+        return
     r = size / 2.0
     vf = (
         f"crop=min(iw\\,ih):min(iw\\,ih),"
@@ -87,10 +136,10 @@ def _render_round_png(ffmpeg_bin, src_path, dst_path, size):
 
 def build_profile_avatars(ffmpeg_bin, src_path, app_data_dir):
     """Gera avatar circular 64x64 e 24x24 em app_data_dir e retorna (lg_path, sm_path)."""
-    if not ffmpeg_bin or not os.path.isfile(ffmpeg_bin):
-        raise RuntimeError("FFmpeg não encontrado para processar a foto do perfil.")
     if not src_path or not os.path.isfile(src_path):
         raise RuntimeError("Arquivo de imagem inválido.")
+    if Image is None and (not ffmpeg_bin or not os.path.isfile(ffmpeg_bin)):
+        raise RuntimeError("FFmpeg não encontrado para processar a foto do perfil.")
     os.makedirs(app_data_dir, exist_ok=True)
     lg_path = os.path.join(app_data_dir, AVATAR_FILENAME_LG)
     sm_path = os.path.join(app_data_dir, AVATAR_FILENAME_SM)
@@ -119,15 +168,87 @@ def clear_profile_overlay(app_data_dir):
             pass
 
 
+def _build_overlay_pil(clean_name, avatar_lg, out_path, size_key="Médio"):
+    av_px, font_px, h_px, pad_x, gap_px = OVERLAY_SIZES.get(size_key, OVERLAY_SIZES["Médio"])
+    scale = 3
+    font_path = _find_windows_font_path()
+    try:
+        font = ImageFont.truetype(font_path, font_px * scale) if font_path else ImageFont.load_default()
+    except Exception:
+        font = ImageFont.load_default()
+
+    dummy = ImageDraw.Draw(Image.new("RGBA", (10, 10), (0, 0, 0, 0)))
+    if clean_name:
+        bbox = dummy.textbbox((0, 0), clean_name, font=font)
+        text_w = (bbox[2] - bbox[0]) / scale
+        w_px = int(pad_x + av_px + gap_px + text_w + (pad_x + 8))
+    else:
+        w_px = int(pad_x + av_px + pad_x)
+    w_px = max(h_px, w_px + (w_px % 2))
+
+    hi_w, hi_h = w_px * scale, h_px * scale
+    canvas = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(canvas)
+    draw.rounded_rectangle(
+        (0, 0, hi_w - 1, hi_h - 1),
+        radius=hi_h // 2,
+        fill=(16, 16, 20, 224),
+    )
+
+    hi_av = av_px * scale
+    av_x = pad_x * scale
+    av_y = (hi_h - hi_av) // 2
+
+    if os.path.isfile(avatar_lg):
+        with Image.open(avatar_lg) as av_im:
+            av = av_im.convert("RGBA").resize((hi_av, hi_av), Image.Resampling.LANCZOS)
+        mask = Image.new("L", (hi_av, hi_av), 0)
+        ImageDraw.Draw(mask).ellipse((0, 0, hi_av - 1, hi_av - 1), fill=255)
+        canvas.paste(av, (av_x, av_y), mask)
+    else:
+        draw.ellipse((av_x, av_y, av_x + hi_av - 1, av_y + hi_av - 1), fill=(38, 38, 46, 255))
+        initials = profile_initials(clean_name)
+        try:
+            ini_font = ImageFont.truetype(font_path, max(10, int(av_px * 0.42)) * scale) if font_path else font
+        except Exception:
+            ini_font = font
+        ib = draw.textbbox((0, 0), initials, font=ini_font)
+        iw, ih = ib[2] - ib[0], ib[3] - ib[1]
+        draw.text(
+            (av_x + (hi_av - iw) / 2 - ib[0], av_y + (hi_av - ih) / 2 - ib[1]),
+            initials,
+            font=ini_font,
+            fill=(248, 250, 252, 255),
+        )
+
+    if clean_name:
+        tb = draw.textbbox((0, 0), clean_name, font=font)
+        th = tb[3] - tb[1]
+        tx = (pad_x + av_px + gap_px) * scale - tb[0]
+        ty = (hi_h - th) / 2 - tb[1]
+        draw.text((tx, ty), clean_name, font=font, fill=(248, 250, 252, 255))
+
+    final = canvas.resize((w_px, h_px), Image.Resampling.LANCZOS)
+    final.save(out_path, "PNG")
+    return out_path
+
+
 def build_profile_overlay_png(ffmpeg_bin, name, app_data_dir, size_key="Médio"):
-    """Gera PNG transparente com pilula escura + foto circular (ou iniciais) + nome."""
-    if not ffmpeg_bin or not os.path.isfile(ffmpeg_bin):
-        return None
-    clean_name = (name or "").strip()[:24]
+    """Gera PNG transparente com pilula escura anti-aliased + foto circular + primeira palavra do nome."""
+    clean_name = first_word_name(name)
     avatar_lg = os.path.join(app_data_dir, AVATAR_FILENAME_LG)
     has_avatar = os.path.isfile(avatar_lg)
     if not clean_name and not has_avatar:
         clear_profile_overlay(app_data_dir)
+        return None
+
+    os.makedirs(app_data_dir, exist_ok=True)
+    out_path = os.path.join(app_data_dir, OVERLAY_FILENAME)
+
+    if Image is not None:
+        return _build_overlay_pil(clean_name, avatar_lg, out_path, size_key)
+
+    if not ffmpeg_bin or not os.path.isfile(ffmpeg_bin):
         return None
 
     av_px, font_px, h_px, pad_x, gap_px = OVERLAY_SIZES.get(size_key, OVERLAY_SIZES["Médio"])
@@ -143,9 +264,6 @@ def build_profile_overlay_png(ffmpeg_bin, name, app_data_dir, size_key="Médio")
     r_pill = h_px // 2
     av_y = (h_px - av_px) // 2
     text_x = pad_x + av_px + gap_px
-
-    os.makedirs(app_data_dir, exist_ok=True)
-    out_path = os.path.join(app_data_dir, OVERLAY_FILENAME)
 
     # Mascara de pilula arredondada em RGBA
     bg_expr = (
