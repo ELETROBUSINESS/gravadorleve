@@ -3108,7 +3108,7 @@ class GravadorApp:
             tk.Label(row, image=icon_img, bg=SURFACE).pack(side="left", padx=(0, 8))
             lbl = tk.Label(
                 row, text=label_text, bg=SURFACE, fg=TEXT,
-                font=("Segoe UI", 9), anchor="w",
+                font=("Segoe UI", 9), anchor="w", width=1,
             )
             lbl.pack(side="left", fill="x", expand=True)
             eye = tk.Label(row, image=self._ic_eye_on, bg=SURFACE, cursor="hand2", padx=4)
@@ -3243,15 +3243,15 @@ class GravadorApp:
                 on = bool(var.get())
                 eye.configure(image=self._ic_eye_on if on else self._ic_eye_off)
                 self._screen_row_lbls[key].configure(fg=TEXT if on else MUTED)
-            # Atualiza o rotulo de Monitor para indicar janela especifica quando selecionada
+            # Atualiza o rotulo de Monitor usando o espaco real disponivel (sem corte fixo em 22 chars)
             if "screen" in self._screen_row_lbls:
                 sel = (self.monitor_var.get() or "").strip()
+                lbl = self._screen_row_lbls["screen"]
                 if sel.startswith("Janela: "):
                     wname = sel[len("Janela: "):].strip()
-                    short = wname if len(wname) <= 22 else (wname[:21] + "…")
-                    self._screen_row_lbls["screen"].configure(text=short)
+                    lbl.configure(text=wname)
                 else:
-                    self._screen_row_lbls["screen"].configure(text=sel or "Monitor")
+                    lbl.configure(text=sel or "Monitor")
         self._layout_preview_time_badge()
 
     def _close_source_menu(self):
@@ -3328,10 +3328,16 @@ class GravadorApp:
         self._save_config()
 
     def _transform_bbox(self, cw, ch):
-        sw = cw * self._source_scale
-        sh = ch * self._source_scale
-        x0 = (cw - sw) / 2.0 + self._source_ox * cw
-        y0 = (ch - sh) / 2.0 + self._source_oy * ch
+        # Borda abraca exatamente a janela/conteudo capturado (e nao o frame preto inteiro)
+        nx, ny, nw, nh = getattr(self._preview_capturer, "last_content_box", (0.0, 0.0, 1.0, 1.0))
+        bw = nw * cw
+        bh = nh * ch
+        cx = (nx + nw / 2.0) * cw + self._source_ox * cw
+        cy = (ny + nh / 2.0) * ch + self._source_oy * ch
+        sw = bw * self._source_scale
+        sh = bh * self._source_scale
+        x0 = cx - sw / 2.0
+        y0 = cy - sh / 2.0
         return x0, y0, x0 + sw, y0 + sh
 
     def _redraw_transform_box(self):

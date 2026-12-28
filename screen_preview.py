@@ -264,6 +264,7 @@ class ScreenPreviewCapturer:
         self._cached_rects = []
         self._cached_rects_ts = 0.0
         self.last_window_minimized = False
+        self.last_content_box = (0.0, 0.0, 1.0, 1.0)  # (nx, ny, nw, nh) normalizado no frame 16:9
 
     def _ensure_buffers(self, tw, th):
         if self._src_dc and self._mem_dc and self._hbmp and self._tw == tw and self._th == th:
@@ -352,11 +353,13 @@ class ScreenPreviewCapturer:
             info = find_window_info(window_title)
             if not info:
                 self.last_window_minimized = False
+                self.last_content_box = (0.0, 0.0, 1.0, 1.0)
                 gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
                 return tw, th
             hwnd, sx, sy, sw, sh, is_min = info
             if is_min or sw <= 0 or sh <= 0:
                 self.last_window_minimized = True
+                self.last_content_box = (0.0, 0.0, 1.0, 1.0)
                 gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
                 return tw, th
             self.last_window_minimized = False
@@ -367,6 +370,7 @@ class ScreenPreviewCapturer:
             dh = max(1, int(sh * scale))
             dx = (tw - dw) // 2
             dy = (th - dh) // 2
+            self.last_content_box = (dx / tw, dy / th, dw / tw, dh / th)
 
             # Captura isolada diretamente da janela alvo via PrintWindow (ignora janelas na frente)
             captured = False
@@ -400,6 +404,7 @@ class ScreenPreviewCapturer:
         dh = max(1, int(sh * scale))
         dx = (tw - dw) // 2
         dy = (th - dh) // 2
+        self.last_content_box = (dx / tw, dy / th, dw / tw, dh / th)
 
         if dx > 0 or dy > 0:
             gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
