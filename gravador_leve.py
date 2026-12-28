@@ -2875,6 +2875,8 @@ class GravadorApp:
             self.preview_canvas.tag_raise(self.preview_res_txt_id)
         if hasattr(self, "preview_profile_id"):
             self.preview_canvas.tag_raise(self.preview_profile_id)
+        if hasattr(self, "preview_time_badge_id"):
+            self.preview_canvas.tag_raise(self.preview_time_badge_id)
 
     def _preview_render_tick(self):
         if self._preview_active and not self.session:
@@ -2974,11 +2976,11 @@ class GravadorApp:
         self._ic_time = render_icon("time", 16, MUTED)
         self._ic_user = render_icon("user", 16, MUTED)
 
-        # Stage horizontal: previa ao vivo (esquerda) + barra vertical do microfone (direita)
+        # Stage: previa ao vivo centralizada (audio movido para a janela Audio abaixo)
         self.preview_stage = tk.Frame(frame, bg=BG)
 
         self.preview_frame = tk.Frame(self.preview_stage, bg=BG)
-        self.preview_frame.pack(side="left", fill="both", expand=True)
+        self.preview_frame.pack(fill="both", expand=True)
 
         self.preview_canvas = tk.Canvas(
             self.preview_frame, bg="#000000",
@@ -2998,21 +3000,12 @@ class GravadorApp:
         self.preview_profile_id = self.preview_canvas.create_image(
             0, 0, anchor="sw", state="hidden",
         )
-        self.preview_canvas.bind("<Configure>", self._on_preview_configure)
-
-        # Barra lateral: apenas microfone + icone clicavel para mutar
-        meter_panel = tk.Frame(self.preview_stage, bg=BG, width=36)
-        meter_panel.pack(side="right", fill="y", padx=(14, 0))
-        meter_panel.pack_propagate(False)
-
-        self.ready_mic_bar = VerticalBar(meter_panel, width=6, height=160)
-        self.ready_mic_bar.pack(fill="y", expand=True, pady=(6, 8))
-
-        self.side_mic_mute_btn = tk.Label(
-            meter_panel, image=self._ic_mic_on, bg=BG, cursor="hand2", pady=2,
+        self._preview_time_badge_photo = self._build_preview_time_badge_photo()
+        self.preview_time_badge_id = self.preview_canvas.create_image(
+            0, 0, anchor="ne", state="hidden",
         )
-        self.side_mic_mute_btn.pack()
-        self.side_mic_mute_btn.bind("<Button-1>", lambda e: self._toggle_mic_mute())
+        self.preview_canvas.bind("<Configure>", self._on_preview_configure)
+        self._layout_preview_time_badge()
 
         # Linha principal: tempo | botao Gravar | atalho (sempre com gap da previa)
         self.ready_controls_row = tk.Frame(frame, bg=BG)
@@ -3076,7 +3069,7 @@ class GravadorApp:
             values_provider=_capture_options,
             bg=BG,
         )
-        src_dd.configure(width=185)
+        src_dd.configure(width=200, height=28)
         src_dd.pack_propagate(False)
         src_dd.pack(side="right")
 
@@ -3116,7 +3109,7 @@ class GravadorApp:
         )
         _add_screen_item(
             "badge", self._ic_time, "Tempo de gravação", self.show_badge_var,
-            lambda: None,
+            self._layout_preview_time_badge,
         )
         _add_screen_item(
             "profile", self._ic_user, "Perfil", self.show_profile_in_video_var,
@@ -3207,13 +3200,10 @@ class GravadorApp:
     def _sync_dock_ui(self):
         mic_muted = bool(self.mic_muted_var.get())
         sys_muted = bool(self.sys_muted_var.get())
-        if hasattr(self, "side_mic_mute_btn"):
-            self.side_mic_mute_btn.configure(image=self._ic_mic_off if mic_muted else self._ic_mic_on)
         if hasattr(self, "dock_mic_btn"):
             self.dock_mic_btn.configure(image=self._ic_mic_off if mic_muted else self._ic_mic_on)
             self.dock_mic_lbl.configure(fg=MUTED if mic_muted else TEXT)
             if mic_muted:
-                self.ready_mic_bar.set_paused(True)
                 self.dock_mic_bar.set_paused(True)
         if hasattr(self, "dock_sys_btn"):
             self.dock_sys_btn.configure(image=self._ic_vol_off if sys_muted else self._ic_vol_on)
@@ -3225,6 +3215,70 @@ class GravadorApp:
                 on = bool(var.get())
                 eye.configure(image=self._ic_eye_on if on else self._ic_eye_off)
                 self._screen_row_lbls[key].configure(fg=TEXT if on else MUTED)
+        self._layout_preview_time_badge()
+
+    def _build_preview_time_badge_photo(self):
+        if Image is None or ImageDraw is None or ImageTk is None:
+            return None
+        w, h, scale = 78, 28, 3
+        hi_w, hi_h = w * scale, h * scale
+        img = Image.new("RGBA", (hi_w, hi_h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.rounded_rectangle(
+            (0, 0, hi_w - 1, hi_h - 1),
+            radius=hi_h // 2,
+            fill=(20, 20, 22, 232),
+            outline=(36, 36, 42, 255),
+            width=scale,
+        )
+        # Ponto vermelho indicador de gravacao
+        cx, cy, r = 15 * scale, hi_h // 2, 4 * scale
+        draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(224, 19, 26, 255))
+        # Texto "00:00"
+        font = None
+        for fp in (r"C:\Windows\Fonts\consolab.ttf", r"C:\Windows\Fonts\consola.ttf", r"C:\Windows\Fonts\segoeuib.ttf"):
+            if os.path.isfile(fp):
+                try:
+                    font = ImageFont.truetype(fp, 12 * scale)
+                    break
+                except Exception:
+                    pass
+        if font is None:
+            font = ImageFont.load_default()
+        tb = draw.textbbox((0, 0), "00:00", font=font)
+        th = tb[3] - tb[1]
+        draw.text(
+            (26 * scale - tb[0], (hi_h - th) / 2 - tb[1]),
+            "00:00",
+            font=font,
+            fill=(255, 255, 255, 255),
+        )
+        return ImageTk.PhotoImage(img.resize((w, h), Image.Resampling.LANCZOS))
+
+    def _layout_preview_time_badge(self, w=None, h=None):
+        if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_time_badge_id"):
+            return
+        if w is None or h is None:
+            w = max(1, int(self.preview_canvas.winfo_width()))
+            h = max(1, int(self.preview_canvas.winfo_height()))
+        show = bool(self.show_badge_var.get()) and bool(getattr(self, "_preview_time_badge_photo", None))
+        if not show:
+            self.preview_canvas.itemconfigure(self.preview_time_badge_id, state="hidden")
+            return
+        pad = 14
+        pos = self.badge_pos_var.get()
+        pos_map = {
+            "Superior esquerdo": (pad, pad, "nw"),
+            "Superior direito": (w - pad, pad, "ne"),
+            "Inferior esquerdo": (pad, h - pad, "sw"),
+            "Inferior direito": (w - pad, h - pad, "se"),
+        }
+        x, y, anc = pos_map.get(pos, (w - pad, pad, "ne"))
+        self.preview_canvas.coords(self.preview_time_badge_id, x, y)
+        self.preview_canvas.itemconfigure(
+            self.preview_time_badge_id, image=self._preview_time_badge_photo, anchor=anc, state="normal"
+        )
+        self.preview_canvas.tag_raise(self.preview_time_badge_id)
 
     def _on_preview_stage_configure(self, event):
         avail_w = max(160, int(event.width))
@@ -3248,6 +3302,7 @@ class GravadorApp:
             self.preview_canvas.coords(self._preview_img_id, w // 2, h // 2)
         self._layout_preview_badge(w, h)
         self._layout_preview_profile(w, h)
+        self._layout_preview_time_badge(w, h)
 
     def _layout_preview_profile(self, w=None, h=None):
         if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_profile_id"):
@@ -4504,7 +4559,6 @@ class GravadorApp:
             mic_db = DB_MIN if mic_muted else (self.preview_mic.level_db if self.preview_mic else DB_MIN)
             sys_db = DB_MIN if sys_muted else (self.preview_sys.level_db if self.preview_sys else DB_MIN)
             mic_display_db = DB_MIN if mic_db <= DB_MIN + 0.5 else min(DB_MAX, mic_db + gain)
-            self.ready_mic_bar.set_db(mic_display_db)
             if hasattr(self, "dock_mic_bar"):
                 self.dock_mic_bar.set_db(mic_display_db)
             if hasattr(self, "dock_sys_bar"):
