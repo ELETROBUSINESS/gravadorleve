@@ -1716,29 +1716,57 @@ class RecordingSession:
         def _loop():
             cap = ScreenPreviewCapturer()
             frame_dt = 1.0 / fps
-            next_t = time.perf_counter()
-            last_frame = b"\x00" * (w * h * 4)
+            black_frame = b"\x00" * (w * h * 4)
+            shared_lock = threading.Lock()
+            shared = {"frame": black_frame}
+            cap_stop = threading.Event()
+
+            # Captura desacoplada da escrita no pipe: mesmo que PrintWindow oscile < fps,
+            # o writer repete o ultimo frame e mantem o video 1:1 com o tempo real e o audio.
+            def _capture_loop():
+                try:
+                    while not cap_stop.is_set() and not stop_ev.is_set() and proc.poll() is None:
+                        t_cap = time.perf_counter()
+                        raw = cap.capture_raw_bgra(
+                            0, w, h, window_title=win_title,
+                            source_scale=scale, source_ox=ox, source_oy=oy,
+                        )
+                        if raw and len(raw) == len(black_frame):
+                            with shared_lock:
+                                shared["frame"] = raw
+                        # Evita consumir 100% CPU se a captura estiver muito rapida
+                        elapsed_cap = time.perf_counter() - t_cap
+                        wait_s = frame_dt - elapsed_cap
+                        if wait_s > 0.002:
+                            time.sleep(wait_s)
+                finally:
+                    cap.close()
+
+            cap_thread = threading.Thread(target=_capture_loop, daemon=True)
+            cap_thread.start()
+
+            t0 = time.perf_counter()
+            frames_sent = 0
             try:
                 while not stop_ev.is_set() and proc.poll() is None:
                     now = time.perf_counter()
-                    if now < next_t:
-                        time.sleep(min(0.01, next_t - now))
+                    expected = int((now - t0) * fps) + 1
+                    if frames_sent >= expected:
+                        time.sleep(min(0.005, max(0.001, (frames_sent * frame_dt) - (now - t0))))
                         continue
-                    raw = cap.capture_raw_bgra(
-                        0, w, h, window_title=win_title,
-                        source_scale=scale, source_ox=ox, source_oy=oy,
-                    )
-                    if raw and len(raw) == len(last_frame):
-                        last_frame = raw
+                    with shared_lock:
+                        frame = shared["frame"]
+                    # Envia o frame atual para cada tick devido (limita rajada a 3 por vez)
+                    to_send = min(3, expected - frames_sent)
                     try:
-                        pipe.write(last_frame)
+                        for _ in range(to_send):
+                            pipe.write(frame)
+                            frames_sent += 1
                     except (BrokenPipeError, OSError, ValueError):
                         break
-                    next_t += frame_dt
-                    if next_t < now - frame_dt:
-                        next_t = now + frame_dt
             finally:
-                cap.close()
+                cap_stop.set()
+                cap_thread.join(timeout=2)
                 try:
                     pipe.flush()
                     pipe.close()
