@@ -2425,11 +2425,19 @@ class GravadorApp:
         self._preview_size = (800, 450)
         self._latest_ppm = None
         self._latest_pil = None
+        self._last_pil_res = None
         self._preview_frame_seq = 0
         self._rendered_frame_seq = -1
         self._preview_lock = threading.Lock()
         self._preview_thread_stop = threading.Event()
         self._preview_img_id = None
+        self._source_scale = 1.0
+        self._source_ox = 0.0
+        self._source_oy = 0.0
+        self._source_selected = False
+        self._drag_mode = None  # None | 'move' | 'nw' | 'ne' | 'sw' | 'se'
+        self._drag_start = None
+        self._source_menu_popup = None
         self._app_icon_img = None
         self._apply_icon(self.root)
         apply_dark_titlebar(self.root)
@@ -2659,6 +2667,12 @@ class GravadorApp:
                 self.mic_muted_var.set(cfg["mic_muted"])
             if isinstance(cfg.get("sys_muted"), bool):
                 self.sys_muted_var.set(cfg["sys_muted"])
+            if isinstance(cfg.get("source_scale"), (int, float)):
+                self._source_scale = max(0.2, min(3.0, float(cfg["source_scale"])))
+            if isinstance(cfg.get("source_ox"), (int, float)):
+                self._source_ox = max(-1.5, min(1.5, float(cfg["source_ox"])))
+            if isinstance(cfg.get("source_oy"), (int, float)):
+                self._source_oy = max(-1.5, min(1.5, float(cfg["source_oy"])))
             if isinstance(cfg.get("perf_monitor"), bool):
                 self.perf_monitor_var.set(cfg["perf_monitor"])
             prof_name = cfg.get("profile_name")
@@ -2695,6 +2709,9 @@ class GravadorApp:
                 "show_screen": bool(self.show_screen_var.get()),
                 "mic_muted": bool(self.mic_muted_var.get()),
                 "sys_muted": bool(self.sys_muted_var.get()),
+                "source_scale": round(float(self._source_scale), 3),
+                "source_ox": round(float(self._source_ox), 3),
+                "source_oy": round(float(self._source_oy), 3),
                 "perf_monitor": bool(self.perf_monitor_var.get()),
                 "profile_name": self.profile_name_var.get().strip()[:24],
                 "show_profile": bool(self.show_profile_var.get()),
@@ -2819,8 +2836,10 @@ class GravadorApp:
             seq = self._preview_frame_seq
             if seq == self._rendered_frame_seq:
                 return
-            pil_res = self._latest_pil
+            pil_res = self._latest_pil if self._latest_pil is not None else self._last_pil_res
             ppm_res = self._latest_ppm
+            if self._latest_pil is not None:
+                self._last_pil_res = self._latest_pil
             self._latest_pil = None
             self._latest_ppm = None
             self._rendered_frame_seq = seq
@@ -2832,6 +2851,16 @@ class GravadorApp:
 
         if pil_res is not None and ImageTk is not None:
             pil_img, pw, ph = pil_res
+            # Aplica zoom e deslocamento estilo OBS quando transform diferente do padrao
+            if abs(self._source_scale - 1.0) > 0.005 or abs(self._source_ox) > 0.002 or abs(self._source_oy) > 0.002:
+                canvas_img = Image.new("RGB", (pw, ph), (0, 0, 0))
+                sw = max(16, int(round(pw * self._source_scale)))
+                sh = max(16, int(round(ph * self._source_scale)))
+                scaled = pil_img.resize((sw, sh), Image.Resampling.BILINEAR)
+                px = int(round((pw - sw) / 2 + self._source_ox * pw))
+                py = int(round((ph - sh) / 2 + self._source_oy * ph))
+                canvas_img.paste(scaled, (px, py))
+                pil_img = canvas_img
             try:
                 if self._preview_photo is None or self._preview_photo_size != (pw, ph) or not isinstance(self._preview_photo, ImageTk.PhotoImage):
                     self._preview_photo = ImageTk.PhotoImage(pil_img)
@@ -2844,7 +2873,6 @@ class GravadorApp:
                     else:
                         self.preview_canvas.itemconfigure(self._preview_img_id, image=self._preview_photo, state="normal")
                 else:
-                    # Reutiliza o mesmo PhotoImage na GPU/Tcl via paste() (sem realocar)
                     self._preview_photo.paste(pil_img)
                     self.preview_canvas.itemconfigure(self._preview_img_id, state="normal")
                 self.preview_canvas.coords(self._preview_img_id, cw // 2, ch // 2)
@@ -2877,6 +2905,7 @@ class GravadorApp:
             self.preview_canvas.tag_raise(self.preview_profile_id)
         if hasattr(self, "preview_time_badge_id"):
             self.preview_canvas.tag_raise(self.preview_time_badge_id)
+        self._redraw_transform_box()
 
     def _preview_render_tick(self):
         if self._preview_active and not self.session:
@@ -2975,6 +3004,8 @@ class GravadorApp:
         self._ic_desktop = render_icon("desktop", 16, MUTED)
         self._ic_time = render_icon("time", 16, MUTED)
         self._ic_user = render_icon("user", 16, MUTED)
+        self._ic_menu = render_icon("menu", 16, MUTED)
+        self._ic_menu_hover = render_icon("menu", 16, WHITE)
 
         # Stage: previa ao vivo centralizada (audio movido para a janela Audio abaixo)
         self.preview_stage = tk.Frame(frame, bg=BG)
@@ -3005,6 +3036,10 @@ class GravadorApp:
             0, 0, anchor="ne", state="hidden",
         )
         self.preview_canvas.bind("<Configure>", self._on_preview_configure)
+        self.preview_canvas.bind("<Button-1>", self._on_preview_press)
+        self.preview_canvas.bind("<B1-Motion>", self._on_preview_drag)
+        self.preview_canvas.bind("<ButtonRelease-1>", self._on_preview_release)
+        self.preview_canvas.bind("<Double-Button-1>", self._on_preview_reset_transform)
         self._layout_preview_time_badge()
 
         # Linha principal: tempo | botao Gravar | atalho (sempre com gap da previa)
@@ -3052,26 +3087,12 @@ class GravadorApp:
         )
         screen_card.grid(row=0, column=0, sticky="nsew", padx=(0, 6))
 
-        screen_hdr = tk.Frame(screen_card, bg=SURFACE, padx=12, pady=8)
+        screen_hdr = tk.Frame(screen_card, bg=SURFACE, padx=12, pady=10)
         screen_hdr.pack(fill="x")
         tk.Label(
             screen_hdr, text="Tela", bg=SURFACE, fg=TEXT,
             font=("Segoe UI", 9, "bold"),
         ).pack(side="left")
-
-        def _capture_options():
-            wins = [f"Janela: {t}" for t in list_open_windows()]
-            return [*self.mon_opts, *wins]
-
-        src_dd = DarkDropdown(
-            screen_hdr, self.monitor_var, _capture_options(),
-            on_change=lambda _v: self._save_config(),
-            values_provider=_capture_options,
-            bg=BG,
-        )
-        src_dd.configure(width=200, height=28)
-        src_dd.pack_propagate(False)
-        src_dd.pack(side="right")
 
         tk.Frame(screen_card, bg=BORDER, height=1).pack(fill="x")
 
@@ -3081,7 +3102,7 @@ class GravadorApp:
         self._screen_eye_btns = {}
         self._screen_row_lbls = {}
 
-        def _add_screen_item(key, icon_img, label_text, var, on_toggle):
+        def _add_screen_item(key, icon_img, label_text, var, on_toggle, show_menu=False):
             row = tk.Frame(screen_list, bg=SURFACE, pady=5, padx=4)
             row.pack(fill="x")
             tk.Label(row, image=icon_img, bg=SURFACE).pack(side="left", padx=(0, 8))
@@ -3092,6 +3113,13 @@ class GravadorApp:
             lbl.pack(side="left", fill="x", expand=True)
             eye = tk.Label(row, image=self._ic_eye_on, bg=SURFACE, cursor="hand2", padx=4)
             eye.pack(side="right")
+
+            if show_menu:
+                menu_btn = tk.Label(row, image=self._ic_menu, bg=SURFACE, cursor="hand2", padx=6)
+                menu_btn.pack(side="right")
+                menu_btn.bind("<Enter>", lambda e, b=menu_btn: b.configure(image=self._ic_menu_hover))
+                menu_btn.bind("<Leave>", lambda e, b=menu_btn: b.configure(image=self._ic_menu))
+                menu_btn.bind("<Button-1>", lambda e, b=menu_btn: self._open_source_menu(b))
 
             def _toggle(_e=None):
                 var.set(not var.get())
@@ -3105,7 +3133,7 @@ class GravadorApp:
 
         _add_screen_item(
             "screen", self._ic_desktop, "Monitor", self.show_screen_var,
-            self._on_screen_visibility_toggle,
+            self._on_screen_visibility_toggle, show_menu=True,
         )
         _add_screen_item(
             "badge", self._ic_time, "Tempo de gravação", self.show_badge_var,
@@ -3215,7 +3243,182 @@ class GravadorApp:
                 on = bool(var.get())
                 eye.configure(image=self._ic_eye_on if on else self._ic_eye_off)
                 self._screen_row_lbls[key].configure(fg=TEXT if on else MUTED)
+            # Atualiza o rotulo de Monitor para indicar janela especifica quando selecionada
+            if "screen" in self._screen_row_lbls:
+                sel = (self.monitor_var.get() or "").strip()
+                if sel.startswith("Janela: "):
+                    wname = sel[len("Janela: "):].strip()
+                    short = wname if len(wname) <= 22 else (wname[:21] + "…")
+                    self._screen_row_lbls["screen"].configure(text=short)
+                else:
+                    self._screen_row_lbls["screen"].configure(text=sel or "Monitor")
         self._layout_preview_time_badge()
+
+    def _close_source_menu(self):
+        if self._source_menu_popup:
+            try:
+                self._source_menu_popup.destroy()
+            except Exception:
+                pass
+            self._source_menu_popup = None
+
+    def _open_source_menu(self, anchor_widget):
+        if self._source_menu_popup and self._source_menu_popup.winfo_exists():
+            self._close_source_menu()
+            return
+        wins = [f"Janela: {t}" for t in list_open_windows()]
+        options = [*self.mon_opts, *wins]
+        if not options:
+            return
+
+        anchor_widget.update_idletasks()
+        x = anchor_widget.winfo_rootx() - 180
+        y = anchor_widget.winfo_rooty() + anchor_widget.winfo_height() + 4
+
+        popup = tk.Toplevel(self.root)
+        popup.overrideredirect(True)
+        popup.attributes("-topmost", True)
+        popup.configure(bg=BORDER)
+        self._source_menu_popup = popup
+
+        inner = tk.Frame(popup, bg=SURFACE)
+        inner.pack(padx=1, pady=1, fill="both", expand=True)
+
+        tk.Label(
+            inner, text="Selecionar tela ou janela", bg=SURFACE, fg=MUTED,
+            font=("Segoe UI", 8, "bold"), anchor="w", padx=10, pady=6,
+        ).pack(fill="x")
+        tk.Frame(inner, bg=BORDER, height=1).pack(fill="x")
+
+        current = self.monitor_var.get()
+        for val in options[:14]:
+            is_sel = (val == current)
+            item_bg = SURFACE_HOVER if is_sel else SURFACE
+            disp = val if len(val) <= 38 else (val[:37] + "…")
+            lbl = tk.Label(
+                inner, text=disp, bg=item_bg,
+                fg=WHITE if is_sel else TEXT,
+                font=("Segoe UI", 9, "bold" if is_sel else "normal"),
+                anchor="w", padx=10, pady=6, cursor="hand2",
+            )
+            lbl.pack(fill="x")
+            lbl.bind("<Enter>", lambda e, l=lbl: l.configure(bg="#26262F"))
+            lbl.bind("<Leave>", lambda e, l=lbl, b=item_bg: l.configure(bg=b))
+            lbl.bind("<Button-1>", lambda e, v=val: self._select_capture_source(v))
+
+        popup.update_idletasks()
+        pw = max(240, popup.winfo_reqwidth())
+        ph = popup.winfo_reqheight()
+        sh = popup.winfo_screenheight()
+        sw = popup.winfo_screenwidth()
+        x = max(8, min(x, sw - pw - 8))
+        if y + ph > sh - 12:
+            y = max(8, anchor_widget.winfo_rooty() - ph - 4)
+        popup.geometry(f"{pw}x{ph}+{x}+{y}")
+        popup.focus_set()
+        popup.bind("<FocusOut>", lambda e: self.root.after(120, self._close_source_menu))
+        popup.bind("<Escape>", lambda e: self._close_source_menu())
+
+    def _select_capture_source(self, val):
+        self.monitor_var.set(val)
+        self._close_source_menu()
+        with self._preview_lock:
+            self._rendered_frame_seq = -1
+        self._sync_dock_ui()
+        self._save_config()
+
+    def _transform_bbox(self, cw, ch):
+        sw = cw * self._source_scale
+        sh = ch * self._source_scale
+        x0 = (cw - sw) / 2.0 + self._source_ox * cw
+        y0 = (ch - sh) / 2.0 + self._source_oy * ch
+        return x0, y0, x0 + sw, y0 + sh
+
+    def _redraw_transform_box(self):
+        if not hasattr(self, "preview_canvas"):
+            return
+        self.preview_canvas.delete("transform_ui")
+        if not self._source_selected or not self.show_screen_var.get():
+            return
+        cw = max(1, int(self.preview_canvas.winfo_width()))
+        ch = max(1, int(self.preview_canvas.winfo_height()))
+        x0, y0, x1, y1 = self._transform_bbox(cw, ch)
+        # Borda vermelha e 4 alcas nos cantos (estilo OBS)
+        self.preview_canvas.create_rectangle(
+            x0, y0, x1, y1, outline=ACCENT, width=2, tags="transform_ui",
+        )
+        hs = 5
+        for cx, cy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+            self.preview_canvas.create_rectangle(
+                cx - hs, cy - hs, cx + hs, cy + hs,
+                fill=WHITE, outline=ACCENT, width=1, tags="transform_ui",
+            )
+        self.preview_canvas.tag_raise("transform_ui")
+
+    def _hit_transform_handle(self, x, y, cw, ch):
+        x0, y0, x1, y1 = self._transform_bbox(cw, ch)
+        tol = 10
+        for name, cx, cy in (("nw", x0, y0), ("ne", x1, y0), ("sw", x0, y1), ("se", x1, y1)):
+            if abs(x - cx) <= tol and abs(y - cy) <= tol:
+                return name
+        if x0 <= x <= x1 and y0 <= y <= y1:
+            return "move"
+        return None
+
+    def _on_preview_press(self, event):
+        if not self.show_screen_var.get():
+            return
+        cw = max(1, int(self.preview_canvas.winfo_width()))
+        ch = max(1, int(self.preview_canvas.winfo_height()))
+        hit = self._hit_transform_handle(event.x, event.y, cw, ch)
+        if hit is not None:
+            self._source_selected = True
+            self._drag_mode = hit
+            self._drag_start = (
+                event.x, event.y, self._source_scale, self._source_ox, self._source_oy, cw, ch,
+            )
+        else:
+            self._source_selected = False
+            self._drag_mode = None
+            self._drag_start = None
+        self._redraw_transform_box()
+
+    def _on_preview_drag(self, event):
+        if not self._drag_mode or not self._drag_start:
+            return
+        sx, sy, base_scale, base_ox, base_oy, cw, ch = self._drag_start
+        dx = event.x - sx
+        dy = event.y - sy
+        if self._drag_mode == "move":
+            self._source_ox = max(-1.5, min(1.5, base_ox + dx / max(1, cw)))
+            self._source_oy = max(-1.5, min(1.5, base_oy + dy / max(1, ch)))
+        else:
+            # Redimensionamento proporcional a partir do centro / canto arrastado
+            sign_x = 1.0 if "e" in self._drag_mode else -1.0
+            sign_y = 1.0 if "s" in self._drag_mode else -1.0
+            delta = (dx * sign_x / max(1, cw) + dy * sign_y / max(1, ch))
+            self._source_scale = max(0.2, min(3.0, base_scale + delta * 1.4))
+        with self._preview_lock:
+            self._rendered_frame_seq = -1
+        self._render_screen_preview()
+        self._redraw_transform_box()
+
+    def _on_preview_release(self, _event):
+        if self._drag_mode:
+            self._drag_mode = None
+            self._drag_start = None
+            self._save_config()
+
+    def _on_preview_reset_transform(self, _event=None):
+        self._source_scale = 1.0
+        self._source_ox = 0.0
+        self._source_oy = 0.0
+        self._source_selected = True
+        with self._preview_lock:
+            self._rendered_frame_seq = -1
+        self._render_screen_preview()
+        self._redraw_transform_box()
+        self._save_config()
 
     def _build_preview_time_badge_photo(self):
         if Image is None or ImageDraw is None or ImageTk is None:
@@ -3303,6 +3506,7 @@ class GravadorApp:
         self._layout_preview_badge(w, h)
         self._layout_preview_profile(w, h)
         self._layout_preview_time_badge(w, h)
+        self._redraw_transform_box()
 
     def _layout_preview_profile(self, w=None, h=None):
         if not hasattr(self, "preview_canvas") or not hasattr(self, "preview_profile_id"):

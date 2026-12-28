@@ -16,17 +16,24 @@ SRCCOPY = 0x00CC0020
 CAPTUREBLT = 0x40000000
 BLACKNESS = 0x00000042
 COLORONCOLOR = 3
+HALFTONE = 4
 DIB_RGB_COLORS = 0
 BI_RGB = 0
 SPI_GETWORKAREA = 0x0030
+PW_CLIENTONLY = 0x00000001
+PW_RENDERFULLCONTENT = 0x00000002
 
 user32.GetDC.argtypes = [wintypes.HWND]
 user32.GetDC.restype = wintypes.HDC
 user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
 user32.ReleaseDC.restype = ctypes.c_int
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.PrintWindow.restype = wintypes.BOOL
 
 gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
 gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 gdi32.DeleteDC.restype = wintypes.BOOL
 gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
@@ -63,6 +70,10 @@ class RECT(ctypes.Structure):
         ("right", ctypes.c_long),
         ("bottom", ctypes.c_long),
     ]
+
+
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -188,15 +199,15 @@ def list_open_windows(
     return titles
 
 
-def find_window_rect(target_title):
-    """Retorna (left, top, width, height) da janela visivel com o titulo informado, ou None."""
+def find_window_info(target_title):
+    """Retorna (hwnd, left, top, width, height, is_minimized) da janela visivel com o titulo informado."""
     needle = (target_title or "").strip().lower()
     if not needle:
         return None
     found = []
 
     def _cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+        if not user32.IsWindowVisible(hwnd):
             return True
         length = user32.GetWindowTextLengthW(hwnd)
         if length <= 0:
@@ -205,18 +216,27 @@ def find_window_rect(target_title):
         user32.GetWindowTextW(hwnd, buf, length + 1)
         title = buf.value.strip().lower()
         if title == needle or needle in title:
+            is_min = bool(user32.IsIconic(hwnd))
             rect = RECT()
             if user32.GetWindowRect(hwnd, ctypes.byref(rect)):
                 w = int(rect.right - rect.left)
                 h = int(rect.bottom - rect.top)
-                if w >= 64 and h >= 64:
-                    found.append((int(rect.left), int(rect.top), w, h))
+                if is_min or (w >= 64 and h >= 64):
+                    found.append((int(hwnd), int(rect.left), int(rect.top), max(0, w), max(0, h), is_min))
                     return False
         return True
 
     cb = WNDENUMPROC(_cb)
     user32.EnumWindows(cb, 0)
     return found[0] if found else None
+
+
+def find_window_rect(target_title):
+    """Retorna (left, top, width, height) da janela visivel com o titulo informado, ou None."""
+    info = find_window_info(target_title)
+    if not info or info[5]:
+        return None
+    return info[1], info[2], info[3], info[4]
 
 
 class ScreenPreviewCapturer:
@@ -227,6 +247,10 @@ class ScreenPreviewCapturer:
         self._mem_dc = None
         self._hbmp = None
         self._old_obj = None
+        self._win_dc = None
+        self._win_hbmp = None
+        self._win_old_obj = None
+        self._win_size = (0, 0)
         self._bits_ptr = ctypes.c_void_p()
         self._tw = 0
         self._th = 0
@@ -239,6 +263,7 @@ class ScreenPreviewCapturer:
         self._bmi.bmiHeader.biCompression = BI_RGB
         self._cached_rects = []
         self._cached_rects_ts = 0.0
+        self.last_window_minimized = False
 
     def _ensure_buffers(self, tw, th):
         if self._src_dc and self._mem_dc and self._hbmp and self._tw == tw and self._th == th:
@@ -284,6 +309,33 @@ class ScreenPreviewCapturer:
         idx = monitor_idx if 0 <= monitor_idx < len(self._cached_rects) else 0
         return self._cached_rects[idx]
 
+    def _ensure_win_buffer(self, sw, sh):
+        if self._win_dc and self._win_hbmp and self._win_size == (sw, sh):
+            return True
+        self._close_win_buffer()
+        self._win_dc = gdi32.CreateCompatibleDC(self._src_dc)
+        if not self._win_dc:
+            return False
+        self._win_hbmp = gdi32.CreateCompatibleBitmap(self._src_dc, sw, sh)
+        if not self._win_hbmp:
+            self._close_win_buffer()
+            return False
+        self._win_old_obj = gdi32.SelectObject(self._win_dc, self._win_hbmp)
+        self._win_size = (sw, sh)
+        return True
+
+    def _close_win_buffer(self):
+        if self._win_dc and self._win_old_obj:
+            gdi32.SelectObject(self._win_dc, self._win_old_obj)
+            self._win_old_obj = None
+        if self._win_hbmp:
+            gdi32.DeleteObject(self._win_hbmp)
+            self._win_hbmp = None
+        if self._win_dc:
+            gdi32.DeleteDC(self._win_dc)
+            self._win_dc = None
+        self._win_size = (0, 0)
+
     def _capture_into_dib(self, monitor_idx=0, max_width=960, max_height=540, window_title=None):
         target_ratio = 16.0 / 9.0
         if max_width / max(1, max_height) > target_ratio:
@@ -293,14 +345,54 @@ class ScreenPreviewCapturer:
             tw = max(16, int(max_width))
             th = max(16, int(tw / target_ratio))
 
-        rect = self._get_target_rect(monitor_idx, window_title)
+        if not self._ensure_buffers(tw, th):
+            return None
+
+        if window_title:
+            info = find_window_info(window_title)
+            if not info:
+                self.last_window_minimized = False
+                gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
+                return tw, th
+            hwnd, sx, sy, sw, sh, is_min = info
+            if is_min or sw <= 0 or sh <= 0:
+                self.last_window_minimized = True
+                gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
+                return tw, th
+            self.last_window_minimized = False
+
+            gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
+            scale = min(tw / sw, th / sh)
+            dw = max(1, int(sw * scale))
+            dh = max(1, int(sh * scale))
+            dx = (tw - dw) // 2
+            dy = (th - dh) // 2
+
+            # Captura isolada diretamente da janela alvo via PrintWindow (ignora janelas na frente)
+            captured = False
+            if self._ensure_win_buffer(sw, sh):
+                gdi32.PatBlt(self._win_dc, 0, 0, sw, sh, BLACKNESS)
+                if user32.PrintWindow(wintypes.HWND(hwnd), self._win_dc, PW_RENDERFULLCONTENT):
+                    gdi32.StretchBlt(
+                        self._mem_dc, dx, dy, dw, dh,
+                        self._win_dc, 0, 0, sw, sh,
+                        SRCCOPY,
+                    )
+                    captured = True
+            if not captured:
+                gdi32.StretchBlt(
+                    self._mem_dc, dx, dy, dw, dh,
+                    self._src_dc, sx, sy, sw, sh,
+                    SRCCOPY,
+                )
+            return tw, th
+
+        self.last_window_minimized = False
+        rect = self._get_target_rect(monitor_idx, None)
         if not rect:
             return None
         sx, sy, sw, sh = rect
         if sw <= 0 or sh <= 0:
-            return None
-
-        if not self._ensure_buffers(tw, th):
             return None
 
         scale = min(tw / sw, th / sh)
@@ -312,7 +404,6 @@ class ScreenPreviewCapturer:
         if dx > 0 or dy > 0:
             gdi32.PatBlt(self._mem_dc, 0, 0, tw, th, BLACKNESS)
 
-        # SRCCOPY sem CAPTUREBLT reduz significativamente o overhead no DWM do Windows
         ok = gdi32.StretchBlt(
             self._mem_dc, dx, dy, dw, dh,
             self._src_dc, sx, sy, sw, sh,
@@ -352,6 +443,7 @@ class ScreenPreviewCapturer:
         return self._header + bytes(rgb), tw, th
 
     def close(self):
+        self._close_win_buffer()
         if self._mem_dc and self._old_obj:
             gdi32.SelectObject(self._mem_dc, self._old_obj)
             self._old_obj = None

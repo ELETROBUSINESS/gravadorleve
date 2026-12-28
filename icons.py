@@ -110,6 +110,12 @@ def _draw_user(draw, s, k, color):
     draw.arc((4.2 * k, 12.8 * k, 19.8 * k, 26.5 * k), start=195, end=345, fill=color, width=lw)
 
 
+def _draw_menu(draw, s, k, color):
+    lw = max(1, int(round(1.9 * k)))
+    for y in (6.5, 12.0, 17.5):
+        draw.line((4.5 * k, y * k, 19.5 * k, y * k), fill=color, width=lw)
+
+
 def _draw_volume(draw, s, k, color, muted=False):
     lw = max(1, int(round(1.7 * k)))
     poly = [
@@ -159,6 +165,8 @@ def render_icon(name, size=18, color="#8E8E98"):
         _draw_volume(draw, s, k, color, muted=False)
     elif name == "volume-mute":
         _draw_volume(draw, s, k, color, muted=True)
+    elif name == "menu":
+        _draw_menu(draw, s, k, color)
     else:
         draw.ellipse((4 * k, 4 * k, 20 * k, 20 * k), outline=color, width=max(1, int(2 * k)))
 
